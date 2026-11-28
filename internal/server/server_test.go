@@ -201,6 +201,40 @@ func TestEPUBAndPDFReaderRoutesRenderInAppReaders(t *testing.T) {
 	assertReaderContains(t, client, baseURL+"/books/"+pdfID+"/read", `/static/vendor/pdfjs-init.js`)
 }
 
+func TestStaticAppJSConcatenatesScriptsInOrder(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL := newTestClient(t)
+	resp, err := client.Get(baseURL + "/static/app.js")
+	if err != nil {
+		t.Fatalf("get app.js: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("app.js status = %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/javascript") {
+		t.Fatalf("app.js content-type = %q", ct)
+	}
+	first := strings.Index(string(body), "/* === 01-core.js === */")
+	last := strings.Index(string(body), "/* === 14-reader-search.js === */")
+	if first < 0 || last < first {
+		t.Fatalf("app.js missing or misordered sections (01 at %d, 14 at %d)", first, last)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, baseURL+"/static/app.js", nil)
+	req.Header.Set("If-None-Match", resp.Header.Get("ETag"))
+	cached, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("conditional get app.js: %v", err)
+	}
+	cached.Body.Close()
+	if cached.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional app.js status = %d, want %d", cached.StatusCode, http.StatusNotModified)
+	}
+}
+
 func TestDeleteAccountForPasswordUserRequiresPassword(t *testing.T) {
 	t.Parallel()
 

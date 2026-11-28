@@ -318,6 +318,14 @@ func (s *Server) routes() {
 	}
 	s.mux.HandleFunc("GET /static/styles.css", serveCombinedAsset("text/css; charset=utf-8", combinedCSS, cssETag))
 
+	// Same for scripts: web/static/js/*.js concatenate into /static/app.js,
+	// so the files keep sharing one script scope in their original order.
+	combinedJS, jsETag, err := buildCombinedAsset(staticFS, "js", ".js")
+	if err != nil {
+		panic(err)
+	}
+	s.mux.HandleFunc("GET /static/app.js", serveCombinedAsset("text/javascript; charset=utf-8", combinedJS, jsETag))
+
 	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
 
 	s.mux.HandleFunc("GET /", s.handleHome)
