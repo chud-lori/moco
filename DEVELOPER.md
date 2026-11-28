@@ -361,6 +361,25 @@ Subsequent deploys (after pushing changes to main):
 
 `deploy.sh` does `git pull` → `docker compose up -d --build` → polls `/api/v1/health` for 30s → prints recent logs. Bails with the last 50 log lines if the health check fails.
 
+#### Cloudflare cache purge (optional)
+
+Once the health check passes, `deploy.sh` purges the Cloudflare zone cache (`purge_everything`) so HTML and unversioned assets (favicon, manifest, OG images) don't stay stale for the edge TTL. It runs only when both of these are set in the shell that runs the script:
+
+| Var | Purpose |
+|-|-|
+| `CF_API_TOKEN` | API token scoped to the moco zone with **Zone → Cache Purge** permission |
+| `CF_ZONE_ID` | The moco zone ID (zone *Overview* page in the dashboard) |
+
+```sh
+# ~/.moco-cf.env (chmod 600): CF_API_TOKEN=...  CF_ZONE_ID=...
+set -a; . ~/.moco-cf.env; set +a
+./deploy.sh
+```
+
+If either is missing the purge is skipped silently. A failed purge prints a warning with the API response but doesn't fail the deploy — the new container is already up by then.
+
+Don't put these in `.env`: compose loads `.env` into the container via `env_file`, so the token would end up in the app's environment.
+
 ### First-time data migration (only if you ran with local storage previously)
 
 ```sh
