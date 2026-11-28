@@ -96,7 +96,9 @@ brew install poppler          # text only
 │   ├── reader/              # markdown parser + reading-time estimates
 │   ├── server/              # HTTP handlers, middleware, templates, view models
 │   │   └── web/             # embed.FS source
-│   │       ├── static/      # styles.css, app.js, og-default.svg
+│   │       ├── static/      # og-default.svg, icons, vendor/ libs
+│   │       │   ├── js/      # NN-*.js, concatenated in name order into /static/app.js
+│   │       │   └── styles/  # NN-*.css, concatenated in name order into /static/styles.css
 │   │       └── templates/   # *.html
 │   ├── storage/             # Backend interface + Local + R2 + Prefixed wrapper
 │   └── store/               # SQLite store + migrations
