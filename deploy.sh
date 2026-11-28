@@ -47,6 +47,24 @@ if [[ $ok -ne 1 ]]; then
 fi
 
 echo "✓ moco is up"
+
+# Optional: purge Cloudflare's edge cache so HTML and unversioned assets
+# refresh now. Skipped unless both vars are set in the shell environment.
+if [[ -n "${CF_API_TOKEN:-}" && -n "${CF_ZONE_ID:-}" ]]; then
+    echo "Purging Cloudflare cache..."
+    # Header goes in on stdin so the token never shows up in `ps`.
+    if resp=$(printf 'Authorization: Bearer %s\n' "$CF_API_TOKEN" | curl -sS -X POST \
+            "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/purge_cache" \
+            -H @- \
+            -H "Content-Type: application/json" \
+            --data '{"purge_everything":true}') \
+        && grep -qE '"success": *true' <<<"$resp"; then
+        echo "  ✓ Cloudflare cache purged"
+    else
+        echo "  ⚠ Cloudflare purge failed (deploy itself succeeded). Response:"
+        echo "    ${resp:-<none>}"
+    fi
+fi
 echo
 echo "==> [4/4] last 20 log lines"
 docker logs --tail 20 moco
