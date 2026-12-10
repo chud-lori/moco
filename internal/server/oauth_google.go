@@ -201,7 +201,8 @@ func fetchGoogleProfile(ctx context.Context, c *http.Client) (googleProfile, err
 
 // findOrCreateGoogleUser implements the auto-link flow:
 //  1. Lookup by google_sub → established Google user, return as-is.
-//  2. Lookup by email → existing password account, link to this sub.
+//  2. Lookup by email → existing account, link to this sub, clear its
+//     password and revoke its sessions.
 //  3. Otherwise → create a brand-new user with no password (Google-only).
 func (s *Server) findOrCreateGoogleUser(r *http.Request, profile googleProfile) (store.User, error) {
 	ctx := r.Context()
@@ -211,7 +212,7 @@ func (s *Server) findOrCreateGoogleUser(r *http.Request, profile googleProfile) 
 		return store.User{}, err
 	}
 	if user, _, err := s.store.GetUserByEmail(ctx, profile.Email); err == nil {
-		if linkErr := s.store.LinkGoogleSub(ctx, user.ID, profile.Sub); linkErr != nil {
+		if linkErr := s.store.LinkGoogleSubResettingPassword(ctx, user.ID, profile.Sub); linkErr != nil {
 			return store.User{}, linkErr
 		}
 		return user, nil

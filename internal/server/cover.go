@@ -32,10 +32,10 @@ func generateCoverSVGWithSalt(book store.Book, salt string) string {
 		title = "Untitled"
 	}
 	author := strings.TrimSpace(book.Author)
-	if author == "" {
+	if author == "" && !book.AnonymousOwner {
 		author = strings.TrimSpace(book.OwnerDisplayName)
 	}
-	if author == "" {
+	if author == "" && !book.AnonymousOwner {
 		author = ownerLocalPart(book.OwnerEmail)
 	}
 
