@@ -19,13 +19,22 @@ const (
 	saltLen             = 16
 )
 
+// hashSlots caps concurrent Argon2 runs, since each allocates argonMemory KiB.
+var hashSlots = make(chan struct{}, 2)
+
+func idKey(password, salt []byte, timeCost, memory uint32, threads uint8, keyLen uint32) []byte {
+	hashSlots <- struct{}{}
+	defer func() { <-hashSlots }()
+	return argon2.IDKey(password, salt, timeCost, memory, threads, keyLen)
+}
+
 func HashPassword(password string) (string, error) {
 	salt := make([]byte, saltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
 
-	hash := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	hash := idKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
 
 	return fmt.Sprintf(
 		"$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s",
@@ -61,7 +70,7 @@ func VerifyPassword(encodedHash, password string) bool {
 		return false
 	}
 
-	hash := argon2.IDKey([]byte(password), salt, timeCost, memory, threads, uint32(len(expected)))
+	hash := idKey([]byte(password), salt, timeCost, memory, threads, uint32(len(expected)))
 	return subtle.ConstantTimeCompare(hash, expected) == 1
 }
 

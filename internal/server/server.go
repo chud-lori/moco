@@ -60,11 +60,12 @@ type Config struct {
 }
 
 type Server struct {
-	cfg       Config
-	mux       *http.ServeMux
-	templates *template.Template
-	store     *store.Store
-	storage   storage.Backend
+	cfg         Config
+	mux         *http.ServeMux
+	templates   *template.Template
+	store       *store.Store
+	storage     storage.Backend
+	authLimiter *ipRateLimiter
 }
 
 func New(cfg Config) *Server {
@@ -96,6 +97,8 @@ func New(cfg Config) *Server {
 		mux:     http.NewServeMux(),
 		store:   dbStore,
 		storage: cfg.Storage,
+
+		authLimiter: newIPRateLimiter(authBurst, authRefillInterval),
 	}
 
 	s.templates = template.Must(template.New("").Funcs(templateFuncs()).ParseFS(embeddedFiles, "web/templates/*.html"))
@@ -112,6 +115,7 @@ func (s *Server) serveBackendObject(w http.ResponseWriter, r *http.Request, key,
 	if contentType != "" {
 		w.Header().Set("Content-Type", contentType)
 	}
+	w.Header().Set("Content-Security-Policy", rawContentSecurityPolicy)
 	if filename != "" {
 		w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", filename))
 	}
@@ -348,15 +352,15 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /feed.xml", s.handleFeed)
 
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
-	s.mux.HandleFunc("POST /api/v1/auth/signup", s.handleSignup)
-	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("POST /api/v1/auth/signup", s.rateLimited(s.handleSignup))
+	s.mux.HandleFunc("POST /api/v1/auth/login", s.rateLimited(s.handleLogin))
 	s.mux.HandleFunc("GET /api/v1/auth/google/start", s.handleGoogleStart)
 	s.mux.HandleFunc("GET /api/v1/auth/google/callback", s.handleGoogleCallback)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
 	s.mux.HandleFunc("PUT /api/v1/auth/me", s.handleUpdateAccount)
-	s.mux.HandleFunc("PUT /api/v1/auth/password", s.handleChangePassword)
-	s.mux.HandleFunc("POST /api/v1/auth/password/set", s.handleSetInitialPassword)
+	s.mux.HandleFunc("PUT /api/v1/auth/password", s.rateLimited(s.handleChangePassword))
+	s.mux.HandleFunc("POST /api/v1/auth/password/set", s.rateLimited(s.handleSetInitialPassword))
 	s.mux.HandleFunc("DELETE /api/v1/auth/me", s.handleDeleteAccount)
 	s.mux.HandleFunc("GET /api/v1/books", s.handleBooks)
 	s.mux.HandleFunc("GET /api/v1/books/public", s.handlePublicBooks)
@@ -904,7 +908,11 @@ func (s *Server) handleInspectBook(w http.ResponseWriter, r *http.Request) {
 	}
 	tmpFile.Close()
 
-	meta, _ := epub.ExtractMetadata(tmpPath, ext)
+	meta, metaErr := epub.ExtractMetadata(tmpPath, ext)
+	if errors.Is(metaErr, epub.ErrEntryTooLarge) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "file contains an entry that is too large"})
+		return
+	}
 	if meta.Title == "" {
 		meta.Title = epub.TitleFromFilename(header.Filename)
 	}
@@ -1001,10 +1009,13 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 	// the inspect endpoint's detected value, so by the time we read it back
 	// here the user has either kept the auto-detected text or replaced it.
 	description := strings.TrimSpace(r.FormValue("description"))
-	if description == "" {
-		if metaForDesc, metaErr := epub.ExtractMetadata(tmpPath, ext); metaErr == nil {
-			description = metaForDesc.Description
-		}
+	metaForDesc, metaErr := epub.ExtractMetadata(tmpPath, ext)
+	if errors.Is(metaErr, epub.ErrEntryTooLarge) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "file contains an entry that is too large"})
+		return
+	}
+	if description == "" && metaErr == nil {
+		description = metaForDesc.Description
 	}
 	if len(description) > 4000 {
 		description = description[:4000]
@@ -1015,7 +1026,7 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 	originalKey := keyForBook(user.ID, bookID, "original"+ext)
 	storedFormat := format
 	storedKey := originalKey
-	storedMIME := safeMIME(header.Header.Get("Content-Type"), ext)
+	storedMIME := bookMIME(format)
 	storedSize := size
 	// Always upload the original first.
 	if err := putFromFile(r.Context(), s.storage, originalKey, tmpPath, storedMIME); err != nil {
@@ -1386,7 +1397,7 @@ func (s *Server) handleServeBookContent(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "book not found"})
 		return
 	}
-	contentType := safeMIME(book.MIMEType, filepath.Ext(book.OriginalFilename))
+	contentType := bookMIME(book.Format)
 	s.serveBackendObject(w, r, book.StoragePath, contentType, book.OriginalFilename)
 }
 
@@ -1559,7 +1570,7 @@ func (s *Server) handleDownloadBook(w http.ResponseWriter, r *http.Request) {
 	// stored format so downloads don't claim ".pdf" while serving epub bytes.
 	filename := downloadFilename(book.OriginalFilename, book.Format)
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
-	s.serveBackendObject(w, r, book.StoragePath, safeMIME(book.MIMEType, filepath.Ext(filename)), filename)
+	s.serveBackendObject(w, r, book.StoragePath, bookMIME(book.Format), filename)
 }
 
 // downloadFilename returns the original filename when its extension matches
@@ -1661,6 +1672,9 @@ const contentSecurityPolicy = "default-src 'self'; " +
 	"base-uri 'self'; " +
 	"form-action 'self'; " +
 	"object-src 'none'"
+
+// rawContentSecurityPolicy keeps a stored file opened as a document scriptless and origin-less.
+const rawContentSecurityPolicy = "default-src 'none'; sandbox"
 
 func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1861,15 +1875,18 @@ func formatFromExt(ext string) string {
 	}
 }
 
-func safeMIME(given, ext string) string {
-	normalized := strings.TrimSpace(strings.ToLower(given))
-	if strings.Contains(normalized, "/") && normalized != "application/octet-stream" && normalized != "binary/octet-stream" {
-		return given
+// bookMIME derives Content-Type from the validated format, never from the uploader.
+func bookMIME(format string) string {
+	switch format {
+	case "pdf":
+		return "application/pdf"
+	case "epub":
+		return "application/epub+zip"
+	case "md":
+		return "text/markdown; charset=utf-8"
+	default:
+		return "application/octet-stream"
 	}
-	if guessed := mime.TypeByExtension(ext); guessed != "" {
-		return guessed
-	}
-	return "application/octet-stream"
 }
 
 // isFragmentRequest reports whether the client wants only the inner content

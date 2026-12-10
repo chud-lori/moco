@@ -59,7 +59,7 @@ Files (book originals, converted EPUBs, covers) live in **storage.Backend**. Eve
 
 Requirements:
 
-- Go 1.25+
+- Go 1.26+
 - Optional but recommended: `calibre`, `mupdf-tools`, `poppler-utils` (for PDF→EPUB; otherwise a pure-Go fallback runs with poor fidelity)
 
 ```sh

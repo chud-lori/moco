@@ -56,6 +56,7 @@ if [[ -n "$REMOTE" ]]; then
   mkdir -p ./backups
   echo "==> rsync ${HOST}:${REMOTE_TARBALL} → ./backups/"
   rsync -avz --progress "${HOST}:${REMOTE_TARBALL}" ./backups/
+  chmod 600 "./backups/$(basename "${REMOTE_TARBALL}")"
   ssh "$HOST" "rm -f /tmp/moco-backup.sh"
   echo "✓ remote backup landed in ./backups/$(basename "${REMOTE_TARBALL}")"
   exit 0
@@ -153,7 +154,8 @@ if [[ $WAS_RUNNING -eq 1 ]]; then
 fi
 
 echo "==> pack ${TARBALL}"
-tar -czf "$TARBALL" -C "$STAGE" .
+(umask 077 && tar -czf "$TARBALL" -C "$STAGE" .)
+chmod 600 "$TARBALL"
 
 SIZE=$(du -h "$TARBALL" | cut -f1)
 echo "✓ ${TARBALL} (${SIZE})"
