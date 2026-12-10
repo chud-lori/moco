@@ -3,6 +3,7 @@ package epub
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"html"
@@ -46,14 +47,14 @@ func DetectPDFConverter() PDFConverter {
 // PDFToEPUB converts a PDF on disk to an EPUB byte slice. It walks the
 // converter chain (ebook-convert → mutool → pdftotext → pure-Go) and returns
 // the first successful output. Each tier preserves more fidelity than the next.
-func PDFToEPUB(title, author string, pdfPath string) ([]byte, PDFConverter, error) {
-	if data, err := convertWithEbookConvert(pdfPath); err == nil {
+func PDFToEPUB(ctx context.Context, title, author string, pdfPath string) ([]byte, PDFConverter, error) {
+	if data, err := convertWithEbookConvert(ctx, pdfPath); err == nil {
 		return data, ConverterEbookConvert, nil
 	}
-	if data, err := convertWithMutool(title, author, pdfPath); err == nil {
+	if data, err := convertWithMutool(ctx, title, author, pdfPath); err == nil {
 		return data, ConverterMutool, nil
 	}
-	if text, err := convertWithPdftotext(pdfPath); err == nil {
+	if text, err := convertWithPdftotext(ctx, pdfPath); err == nil {
 		return buildEPUBFromPlainText(title, author, text), ConverterPdftotext, nil
 	}
 	text, err := extractPDFTextPureGo(pdfPath)
@@ -68,7 +69,7 @@ func PDFToEPUB(title, author string, pdfPath string) ([]byte, PDFConverter, erro
 
 // ----- Tier 1: Calibre's ebook-convert (best fidelity) -----
 
-func convertWithEbookConvert(pdfPath string) ([]byte, error) {
+func convertWithEbookConvert(ctx context.Context, pdfPath string) ([]byte, error) {
 	bin, err := exec.LookPath("ebook-convert")
 	if err != nil {
 		return nil, err
@@ -91,11 +92,12 @@ func convertWithEbookConvert(pdfPath string) ([]byte, error) {
 	//     EPUB cover AND include it as the first chapter image — this
 	//     dedupes that.
 	//   --pretty-print: cleaner XHTML inside the EPUB (better for our reader).
-	cmd := exec.Command(bin, pdfPath, outPath,
+	cmd, cancel := ConverterCommand(ctx, bin, pdfPath, outPath,
 		"--no-default-epub-cover",
 		"--remove-first-image",
 		"--pretty-print",
 	)
+	defer cancel()
 	cmd.Env = append(os.Environ(),
 		"QT_QPA_PLATFORM=offscreen",
 		"DISPLAY=", // explicitly empty so Calibre doesn't try to use a host display
@@ -115,7 +117,7 @@ func convertWithEbookConvert(pdfPath string) ([]byte, error) {
 // into a valid EPUB archive. Vector graphics in the PDF are not preserved
 // (mutool's text-mode output drops drawing operators) — install Calibre's
 // ebook-convert for full image fidelity.
-func convertWithMutool(title, author, pdfPath string) ([]byte, error) {
+func convertWithMutool(ctx context.Context, title, author, pdfPath string) ([]byte, error) {
 	bin, err := exec.LookPath("mutool")
 	if err != nil {
 		return nil, err
@@ -128,7 +130,8 @@ func convertWithMutool(title, author, pdfPath string) ([]byte, error) {
 
 	// Step 1: text+structure as XHTML.
 	outPath := filepath.Join(tmpDir, "book.xhtml")
-	cmd := exec.Command(bin, "convert", "-F", "xhtml", "-o", outPath, pdfPath)
+	cmd, cancel := ConverterCommand(ctx, bin, "convert", "-F", "xhtml", "-o", outPath, pdfPath)
+	defer cancel()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -145,9 +148,10 @@ func convertWithMutool(title, author, pdfPath string) ([]byte, error) {
 	// extract` runs at the PDF-object level and dumps every image it finds.
 	extractDir := filepath.Join(tmpDir, "extract")
 	if err := os.MkdirAll(extractDir, 0o755); err == nil {
-		extractCmd := exec.Command(bin, "extract", pdfPath)
+		extractCmd, cancelExtract := ConverterCommand(ctx, bin, "extract", pdfPath)
 		extractCmd.Dir = extractDir
 		_ = extractCmd.Run() // best-effort: we still build an EPUB even if this fails
+		cancelExtract()
 	}
 
 	// Collect images from BOTH locations: inline siblings of the xhtml, and
@@ -385,12 +389,13 @@ func buildOPFWithImages(title, author string, chapters []Chapter, images []imgFi
 
 // ----- Tier 3: pdftotext (text only, layout-aware) -----
 
-func convertWithPdftotext(pdfPath string) (string, error) {
+func convertWithPdftotext(ctx context.Context, pdfPath string) (string, error) {
 	bin, err := exec.LookPath("pdftotext")
 	if err != nil {
 		return "", err
 	}
-	cmd := exec.Command(bin, "-layout", "-enc", "UTF-8", pdfPath, "-")
+	cmd, cancel := ConverterCommand(ctx, bin, "-layout", "-enc", "UTF-8", pdfPath, "-")
+	defer cancel()
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {

@@ -164,6 +164,7 @@ server {
 
         proxy_set_header Host              $host;
         proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header CF-Connecting-IP  $remote_addr;
         proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
@@ -177,6 +178,24 @@ server {
     }
 }
 ```
+
+With the subdomain proxied through Cloudflare, `$remote_addr` is the Cloudflare
+edge, not the visitor, so every visitor behind one edge would share a rate-limit
+bucket. Have nginx restore the visitor address from Cloudflare's own ranges
+(the file lands in `conf.d`, which Debian's nginx includes in the `http` block):
+
+```bash
+{
+  for ip in $(curl -fsS https://www.cloudflare.com/ips-v4) $(curl -fsS https://www.cloudflare.com/ips-v6); do
+    echo "set_real_ip_from $ip;"
+  done
+  echo "real_ip_header CF-Connecting-IP;"
+} | sudo tee /etc/nginx/conf.d/cloudflare-real-ip.conf
+```
+
+After that `$remote_addr` is the visitor, and the vhost above overwrites any
+`CF-Connecting-IP` a client sends straight to the origin. Re-run the snippet when
+Cloudflare publishes new ranges.
 
 Enable it and reload:
 

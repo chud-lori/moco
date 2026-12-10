@@ -21,6 +21,9 @@ var migrationFiles embed.FS
 
 var ErrNotFound = errors.New("not found")
 
+// ErrCredentialChanged means the password hash moved after the caller verified it.
+var ErrCredentialChanged = errors.New("credential changed")
+
 type Store struct {
 	db *sql.DB
 }
@@ -332,6 +335,25 @@ func (s *Store) CreateSession(ctx context.Context, id, userID, rawToken string, 
 		id, userID, hashToken(rawToken), expiresAt.UTC().Format(time.RFC3339Nano), now.UTC().Format(time.RFC3339Nano),
 	)
 	return err
+}
+
+// CreateSessionIfPasswordHash inserts the session only while the user's hash still equals passwordHash.
+func (s *Store) CreateSessionIfPasswordHash(ctx context.Context, id, userID, rawToken, passwordHash string, expiresAt, now time.Time) error {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at)
+		SELECT ?, ?, ?, ?, ?
+		WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND password_hash = ? AND password_hash != '')`,
+		id, userID, hashToken(rawToken), expiresAt.UTC().Format(time.RFC3339Nano), now.UTC().Format(time.RFC3339Nano),
+		userID, passwordHash,
+	)
+	if err != nil {
+		return err
+	}
+	rows, _ := res.RowsAffected()
+	if rows == 0 {
+		return ErrCredentialChanged
+	}
+	return nil
 }
 
 func (s *Store) GetSession(ctx context.Context, rawToken string) (Session, error) {
@@ -976,6 +998,22 @@ func (s *Store) UpdatePassword(ctx context.Context, userID, newHash string) erro
 	rows, _ := res.RowsAffected()
 	if rows == 0 {
 		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdatePasswordIfHash replaces the hash only while it still equals currentHash.
+func (s *Store) UpdatePasswordIfHash(ctx context.Context, userID, currentHash, newHash string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? AND password_hash = ? AND password_hash != ''`,
+		newHash, now, userID, currentHash)
+	if err != nil {
+		return err
+	}
+	rows, _ := res.RowsAffected()
+	if rows == 0 {
+		return ErrCredentialChanged
 	}
 	return nil
 }

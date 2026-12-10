@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"moco/internal/auth"
 	"moco/internal/store"
 )
 
@@ -254,6 +256,22 @@ func TestClientIPTrustsRealIPOnlyFromLocalProxy(t *testing.T) {
 	}
 }
 
+func TestClientIPPrefersEdgeHeaderFromLocalProxy(t *testing.T) {
+	t.Parallel()
+
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("X-Real-IP", "172.70.1.1")
+	r.Header.Set("CF-Connecting-IP", "203.0.113.7")
+	r.RemoteAddr = "172.18.0.1:5000"
+	if got := clientIP(r); got != "203.0.113.7" {
+		t.Fatalf("via local proxy = %q, want the edge-reported client", got)
+	}
+	r.RemoteAddr = "198.51.100.9:5000"
+	if got := clientIP(r); got != "198.51.100.9" {
+		t.Fatalf("direct public peer = %q, header must be ignored", got)
+	}
+}
+
 func TestWishlistHidesBooksThatWentPrivate(t *testing.T) {
 	t.Parallel()
 
@@ -280,5 +298,116 @@ func TestWishlistHidesBooksThatWentPrivate(t *testing.T) {
 	doJSON(t, owner, http.MethodPut, baseURL+"/api/v1/books/"+bookID+"/visibility", map[string]string{"visibility": "private"}, http.StatusOK).Body.Close()
 	if n := countWishlist(); n != 0 {
 		t.Fatalf("wishlist after going private = %d, want 0", n)
+	}
+}
+
+func TestDeleteAccountIsRateLimited(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL := newTestClient(t)
+	signupUser(t, client, baseURL, "delete-limit@example.com")
+	wrong := map[string]string{"password": "wrong-password"}
+	for i := 1; i < authBurst; i++ {
+		doJSON(t, client, http.MethodDelete, baseURL+"/api/v1/auth/me", wrong, http.StatusUnauthorized).Body.Close()
+	}
+	doJSON(t, client, http.MethodDelete, baseURL+"/api/v1/auth/me", wrong, http.StatusTooManyRequests).Body.Close()
+}
+
+func TestPasswordHashBusyMapsTo503(t *testing.T) {
+	t.Parallel()
+
+	rec := httptest.NewRecorder()
+	writePasswordHashError(rec, auth.ErrBusy)
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("busy status = %d, Retry-After = %q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+}
+
+func TestPasswordWritesRefuseAHashReplacedByGoogleLink(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL, srv := newTestClientWithServer(t)
+	const email = "raced@example.com"
+	userID := signupUser(t, client, baseURL, email)
+	ctx := context.Background()
+	_, verifiedHash, err := srv.store.GetUserByEmail(ctx, email)
+	if err != nil {
+		t.Fatalf("load hash: %v", err)
+	}
+
+	if err := srv.store.LinkGoogleSubResettingPassword(ctx, userID, "sub-race"); err != nil {
+		t.Fatalf("link: %v", err)
+	}
+
+	expires := time.Now().Add(time.Hour)
+	if err := srv.store.CreateSessionIfPasswordHash(ctx, "sess-race", userID, "raw-token", verifiedHash, expires, time.Now()); !errors.Is(err, store.ErrCredentialChanged) {
+		t.Fatalf("session after link: err = %v, want ErrCredentialChanged", err)
+	}
+	if _, err := srv.store.GetSession(ctx, "raw-token"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("session row was written: %v", err)
+	}
+	if err := srv.store.UpdatePasswordIfHash(ctx, userID, verifiedHash, "$argon2id$attacker"); !errors.Is(err, store.ErrCredentialChanged) {
+		t.Fatalf("password update after link: err = %v, want ErrCredentialChanged", err)
+	}
+	if has, err := srv.store.HasPassword(ctx, userID); err != nil || has {
+		t.Fatalf("HasPassword = %v, %v; the link's reset must stand", has, err)
+	}
+}
+
+func TestPasswordWritesSucceedWhileHashUnchanged(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL := newTestClient(t)
+	const email = "steady@example.com"
+	signupUser(t, client, baseURL, email)
+	doJSON(t, client, http.MethodPut, baseURL+"/api/v1/auth/password", map[string]string{
+		"currentPassword": "verysecurepass", "newPassword": "anothersecurepass",
+	}, http.StatusOK).Body.Close()
+	doJSON(t, newLoggedOutClient(t, baseURL), http.MethodPost, baseURL+"/api/v1/auth/login", map[string]string{
+		"email": email, "password": "anothersecurepass",
+	}, http.StatusOK).Body.Close()
+}
+
+func setAnonymousOwner(t *testing.T, client *http.Client, baseURL string) {
+	t.Helper()
+	doJSON(t, client, http.MethodPut, baseURL+"/api/v1/auth/me", map[string]any{"anonymousOwner": true}, http.StatusOK).Body.Close()
+}
+
+func TestPublicBooksJSONHidesAnonymousOwner(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL := newTestClient(t)
+	userID := signupUser(t, client, baseURL, "hidden.owner@example.com")
+	setAnonymousOwner(t, client, baseURL)
+	uploadMultipart(t, client, baseURL, map[string]string{"title": "Nameless", "visibility": "public"}, "file", "n.md", []byte("# N\n"))
+
+	resp, err := newJarClient(t).Get(baseURL + "/api/v1/books/public")
+	if err != nil {
+		t.Fatalf("get public books: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	var payload struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil || len(payload.Items) != 1 {
+		t.Fatalf("unexpected public payload: %s", body)
+	}
+	if strings.Contains(string(body), userID) || strings.Contains(string(body), "hidden.owner") {
+		t.Fatalf("public listing leaks an anonymous owner: %s", body)
+	}
+}
+
+func TestGeneratedCoverHidesAnonymousOwner(t *testing.T) {
+	t.Parallel()
+
+	book := store.Book{ID: "b1", Title: "T", OwnerDisplayName: "Visible Name", OwnerEmail: "secret.local@example.com", AnonymousOwner: true}
+	svg := generateCoverSVG(book)
+	if strings.Contains(svg, "Visible Name") || strings.Contains(svg, "secret.local") {
+		t.Fatalf("anonymous cover names the owner: %s", svg)
+	}
+	book.AnonymousOwner = false
+	if !strings.Contains(generateCoverSVG(book), "Visible Name") {
+		t.Fatal("non-anonymous cover should still fall back to the owner name")
 	}
 }

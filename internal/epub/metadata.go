@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"io"
@@ -43,6 +44,10 @@ func ExtractMetadata(path, ext string) (Metadata, error) {
 const (
 	maxXMLEntryBytes   = 4 << 20
 	maxCoverEntryBytes = 10 << 20
+	// coverInflateBudget caps the bytes inflated across every cover lookup in one archive.
+	coverInflateBudget = 32 << 20
+	// coverReadAttempts caps how many distinct entries one cover lookup may open.
+	coverReadAttempts = 64
 )
 
 // ErrEntryTooLarge reports an archive entry that decompresses past its limit.
@@ -50,22 +55,56 @@ var ErrEntryTooLarge = errors.New("epub entry is too large")
 
 // readZipFile refuses entries that decompress past limit, even when the header lies.
 func readZipFile(f *zip.File, limit int64) ([]byte, error) {
+	body, _, err := inflateZipFile(f, limit)
+	return body, err
+}
+
+// inflateZipFile is readZipFile that also reports how many bytes it inflated, failed or not.
+func inflateZipFile(f *zip.File, limit int64) ([]byte, int64, error) {
 	if f.UncompressedSize64 > uint64(limit) {
-		return nil, ErrEntryTooLarge
+		return nil, 0, ErrEntryTooLarge
 	}
 	rc, err := f.Open()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rc.Close()
 	body, err := io.ReadAll(io.LimitReader(rc, limit+1))
+	n := int64(len(body))
 	if err != nil {
-		return nil, err
+		return nil, n, err
 	}
-	if int64(len(body)) > limit {
-		return nil, ErrEntryTooLarge
+	if n > limit {
+		return nil, n, ErrEntryTooLarge
 	}
-	return body, nil
+	return body, n, nil
+}
+
+// readBudget dedupes entries and bounds total inflation and attempts for one archive.
+type readBudget struct {
+	ctx      context.Context
+	tried    map[*zip.File]bool
+	bytes    int64
+	attempts int
+}
+
+func newReadBudget(ctx context.Context) *readBudget {
+	return &readBudget{ctx: ctx, tried: map[*zip.File]bool{}, bytes: coverInflateBudget, attempts: coverReadAttempts}
+}
+
+// read inflates f at most once and charges what it read, even when the read fails.
+func (b *readBudget) read(f *zip.File, limit int64) ([]byte, bool) {
+	if b.tried[f] || b.attempts <= 0 || b.bytes <= 0 || b.ctx.Err() != nil {
+		return nil, false
+	}
+	b.tried[f] = true
+	b.attempts--
+	body, n, err := inflateZipFile(f, min(limit, b.bytes))
+	b.bytes -= n
+	if err != nil {
+		return nil, false
+	}
+	return body, true
 }
 
 type opfMetadata struct {
@@ -224,17 +263,18 @@ func findOPFPath(zr *zip.Reader) (string, error) {
 //     looks like an image.
 //
 // Returns ok=false if none of the methods produce a readable image.
-func ExtractEPUBCover(path string) (data []byte, ext string, ok bool) {
+func ExtractEPUBCover(ctx context.Context, path string) (data []byte, ext string, ok bool) {
 	zr, err := zip.OpenReader(path)
 	if err != nil {
 		return nil, "", false
 	}
 	defer zr.Close()
+	budget := newReadBudget(ctx)
 
 	opfPath, _ := findOPFPath(&zr.Reader)
 	if opfPath == "" {
 		// No OPF — straight to filename fallback.
-		return coverByFilename(&zr.Reader)
+		return coverByFilename(&zr.Reader, budget)
 	}
 
 	var opfBody []byte
@@ -249,12 +289,12 @@ func ExtractEPUBCover(path string) (data []byte, ext string, ok bool) {
 		}
 	}
 	if len(opfBody) == 0 {
-		return coverByFilename(&zr.Reader)
+		return coverByFilename(&zr.Reader, budget)
 	}
 
 	var parsed opfMetadata
 	if err := xml.Unmarshal(opfBody, &parsed); err != nil {
-		return coverByFilename(&zr.Reader)
+		return coverByFilename(&zr.Reader, budget)
 	}
 
 	opfDir := pathDir(opfPath)
@@ -262,7 +302,7 @@ func ExtractEPUBCover(path string) (data []byte, ext string, ok bool) {
 	// 1. EPUB 3: <item properties="cover-image" .../>
 	for _, item := range parsed.Manifest.Items {
 		if containsToken(item.Properties, "cover-image") && item.Href != "" {
-			if d, e, ok := readZipEntry(&zr.Reader, joinOPFPath(opfDir, item.Href)); ok {
+			if d, e, ok := readZipEntry(&zr.Reader, joinOPFPath(opfDir, item.Href), budget); ok {
 				return d, e, true
 			}
 		}
@@ -279,7 +319,7 @@ func ExtractEPUBCover(path string) (data []byte, ext string, ok bool) {
 	if coverID != "" {
 		for _, item := range parsed.Manifest.Items {
 			if item.ID == coverID && item.Href != "" {
-				if d, e, ok := readZipEntry(&zr.Reader, joinOPFPath(opfDir, item.Href)); ok {
+				if d, e, ok := readZipEntry(&zr.Reader, joinOPFPath(opfDir, item.Href), budget); ok {
 					return d, e, true
 				}
 			}
@@ -300,13 +340,13 @@ func ExtractEPUBCover(path string) (data []byte, ext string, ok bool) {
 		}
 		// If the reference already points at an image, use it directly.
 		if ext := strings.ToLower(extOf(refPath)); isImageExt(ext) {
-			if d, e, ok := readZipEntry(&zr.Reader, refPath); ok {
+			if d, e, ok := readZipEntry(&zr.Reader, refPath, budget); ok {
 				return d, e, true
 			}
 			continue
 		}
 		// Otherwise read the wrapper page and find the first <img src>.
-		wrapper, ok := readZipEntryBytes(&zr.Reader, refPath, maxXMLEntryBytes)
+		wrapper, ok := readZipEntryBytes(&zr.Reader, refPath, maxXMLEntryBytes, budget)
 		if !ok {
 			continue
 		}
@@ -319,16 +359,16 @@ func ExtractEPUBCover(path string) (data []byte, ext string, ok bool) {
 		if i := strings.Index(imgPath, "#"); i >= 0 {
 			imgPath = imgPath[:i]
 		}
-		if d, e, ok := readZipEntry(&zr.Reader, imgPath); ok {
+		if d, e, ok := readZipEntry(&zr.Reader, imgPath, budget); ok {
 			return d, e, true
 		}
 	}
 
 	// 4. Last-ditch: any image whose filename starts with "cover".
-	return coverByFilename(&zr.Reader)
+	return coverByFilename(&zr.Reader, budget)
 }
 
-func coverByFilename(zr *zip.Reader) ([]byte, string, bool) {
+func coverByFilename(zr *zip.Reader, budget *readBudget) ([]byte, string, bool) {
 	for _, f := range zr.File {
 		base := strings.ToLower(f.Name)
 		if i := strings.LastIndex(base, "/"); i >= 0 {
@@ -341,8 +381,8 @@ func coverByFilename(zr *zip.Reader) ([]byte, string, bool) {
 		if !isImageExt(ext) {
 			continue
 		}
-		body, err := readZipFile(f, maxCoverEntryBytes)
-		if err != nil {
+		body, ok := budget.read(f, maxCoverEntryBytes)
+		if !ok {
 			continue
 		}
 		return body, ext, true
@@ -350,34 +390,26 @@ func coverByFilename(zr *zip.Reader) ([]byte, string, bool) {
 	return nil, "", false
 }
 
-func readZipEntry(zr *zip.Reader, name string) ([]byte, string, bool) {
-	body, ok := readZipEntryBytes(zr, name, maxCoverEntryBytes)
+func readZipEntry(zr *zip.Reader, name string, budget *readBudget) ([]byte, string, bool) {
+	body, ok := readZipEntryBytes(zr, name, maxCoverEntryBytes, budget)
 	if !ok {
 		return nil, "", false
 	}
 	return body, strings.ToLower(extOf(name)), true
 }
 
-func readZipEntryBytes(zr *zip.Reader, name string, limit int64) ([]byte, bool) {
+func readZipEntryBytes(zr *zip.Reader, name string, limit int64, budget *readBudget) ([]byte, bool) {
 	name = strings.ReplaceAll(name, "//", "/")
 	for _, f := range zr.File {
 		if f.Name == name {
-			body, err := readZipFile(f, limit)
-			if err != nil {
-				return nil, false
-			}
-			return body, true
+			return budget.read(f, limit)
 		}
 	}
 	// Case-insensitive fallback — some EPUBs zip with mixed case.
 	lowerName := strings.ToLower(name)
 	for _, f := range zr.File {
 		if strings.ToLower(f.Name) == lowerName {
-			body, err := readZipFile(f, limit)
-			if err != nil {
-				return nil, false
-			}
-			return body, true
+			return budget.read(f, limit)
 		}
 	}
 	return nil, false

@@ -361,7 +361,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/v1/auth/me", s.handleUpdateAccount)
 	s.mux.HandleFunc("PUT /api/v1/auth/password", s.rateLimited(s.handleChangePassword))
 	s.mux.HandleFunc("POST /api/v1/auth/password/set", s.rateLimited(s.handleSetInitialPassword))
-	s.mux.HandleFunc("DELETE /api/v1/auth/me", s.handleDeleteAccount)
+	s.mux.HandleFunc("DELETE /api/v1/auth/me", s.rateLimited(s.handleDeleteAccount))
 	s.mux.HandleFunc("GET /api/v1/books", s.handleBooks)
 	s.mux.HandleFunc("GET /api/v1/books/public", s.handlePublicBooks)
 	s.mux.HandleFunc("POST /api/v1/books/upload", s.handleUploadBook)
@@ -768,9 +768,9 @@ func (s *Server) handleSignup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	hash, err := auth.HashPassword(req.Password)
+	hash, err := auth.HashPassword(r.Context(), req.Password)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "password hashing failed"})
+		writePasswordHashError(w, err)
 		return
 	}
 	now := time.Now().UTC()
@@ -795,11 +795,24 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, passwordHash, err := s.store.GetUserByEmail(r.Context(), req.Email)
-	if err != nil || !auth.VerifyPassword(passwordHash, req.Password) {
+	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid credentials"})
 		return
 	}
-	if err := s.issueSession(w, r, user.ID); err != nil {
+	ok, err := auth.VerifyPassword(r.Context(), passwordHash, req.Password)
+	if err != nil {
+		writePasswordHashError(w, err)
+		return
+	}
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid credentials"})
+		return
+	}
+	if err := s.issuePasswordSession(w, r, user.ID, passwordHash); err != nil {
+		if errors.Is(err, store.ErrCredentialChanged) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid credentials"})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "session creation failed"})
 		return
 	}
@@ -858,6 +871,12 @@ func (s *Server) handlePublicBooks(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to load public books"})
 		return
+	}
+	for i := range books {
+		if books[i].AnonymousOwner {
+			books[i].UserID = ""
+			books[i].OwnerDisplayName = ""
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": books})
 }
@@ -923,7 +942,7 @@ func (s *Server) handleInspectBook(w http.ResponseWriter, r *http.Request) {
 	// which was misleading when extraction would have produced a real cover.
 	// Returned as a data URL to avoid a second round trip + a temp object.
 	coverDataURL := ""
-	if extracted, coverExt, ok := tryExtractCover(tmpPath, format); ok {
+	if extracted, coverExt, ok := tryExtractCover(r.Context(), tmpPath, format); ok {
 		mt := mime.TypeByExtension(coverExt)
 		if mt == "" {
 			mt = "image/png"
@@ -1058,7 +1077,7 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 			storedSize = int64(len(epubBytes))
 		}
 	} else if format == "pdf" && convertToEPUB {
-		epubBytes, _, convErr := epub.PDFToEPUB(title, author, tmpPath)
+		epubBytes, _, convErr := epub.PDFToEPUB(r.Context(), title, author, tmpPath)
 		if convErr != nil {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 				"error": "could not convert PDF to EPUB: " + convErr.Error(),
@@ -1093,7 +1112,7 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 	// of the file's first page" — they explicitly want the SVG below.
 	coverForce := r.FormValue("coverForce") == "1"
 	if coverKey == "" && !coverForce {
-		if extracted, coverExt, ok := tryExtractCover(tmpPath, format); ok {
+		if extracted, coverExt, ok := tryExtractCover(r.Context(), tmpPath, format); ok {
 			coverKey = keyForBook(user.ID, bookID, "cover"+coverExt)
 			if err := s.storage.Put(r.Context(), coverKey, bytes.NewReader(extracted), mime.TypeByExtension(coverExt), int64(len(extracted))); err != nil {
 				coverKey = ""
@@ -1761,6 +1780,25 @@ func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, userID str
 	if err := s.store.CreateSession(r.Context(), randomID("sess"), userID, token, expiresAt, time.Now().UTC()); err != nil {
 		return err
 	}
+	s.setSessionCookie(w, token, expiresAt)
+	return nil
+}
+
+// issuePasswordSession refuses with store.ErrCredentialChanged if the verified hash was replaced meanwhile.
+func (s *Server) issuePasswordSession(w http.ResponseWriter, r *http.Request, userID, verifiedHash string) error {
+	token, err := randomToken()
+	if err != nil {
+		return err
+	}
+	expiresAt := time.Now().UTC().Add(14 * 24 * time.Hour)
+	if err := s.store.CreateSessionIfPasswordHash(r.Context(), randomID("sess"), userID, token, verifiedHash, expiresAt, time.Now().UTC()); err != nil {
+		return err
+	}
+	s.setSessionCookie(w, token, expiresAt)
+	return nil
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, token string, expiresAt time.Time) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     s.cfg.CookieName,
 		Value:    token,
@@ -1775,7 +1813,6 @@ func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, userID str
 		Expires:  expiresAt,
 		MaxAge:   int((14 * 24 * time.Hour).Seconds()),
 	})
-	return nil
 }
 
 func (s *Server) requireUser(r *http.Request) (store.User, error) {
@@ -1898,14 +1935,14 @@ func isFragmentRequest(r *http.Request) bool {
 // tryExtractCover pulls a cover image out of the stored book file when
 // possible. EPUB covers come from the OPF manifest; PDF covers are extracted
 // via Calibre or mutool. Returns image bytes + extension on success.
-func tryExtractCover(path, format string) ([]byte, string, bool) {
+func tryExtractCover(ctx context.Context, path, format string) ([]byte, string, bool) {
 	switch format {
 	case "epub":
-		if data, ext, ok := epub.ExtractEPUBCover(path); ok {
+		if data, ext, ok := epub.ExtractEPUBCover(ctx, path); ok {
 			return data, ext, true
 		}
 	case "pdf":
-		if data, ok := extractPDFCoverPNG(path); ok {
+		if data, ok := extractPDFCoverPNG(ctx, path); ok {
 			return data, ".png", true
 		}
 	}
@@ -1917,7 +1954,7 @@ func tryExtractCover(path, format string) ([]byte, string, bool) {
 // deploy without mutool installed is visible in server logs (otherwise the
 // upload silently falls back to a generated SVG and users wonder why their
 // PDF cover wasn't picked up).
-func extractPDFCoverPNG(pdfPath string) ([]byte, bool) {
+func extractPDFCoverPNG(ctx context.Context, pdfPath string) ([]byte, bool) {
 	bin, err := exec.LookPath("mutool")
 	if err != nil {
 		log.Printf("pdf cover extract: mutool not on PATH — install mupdf-tools to enable extraction (%v)", err)
@@ -1932,7 +1969,8 @@ func extractPDFCoverPNG(pdfPath string) ([]byte, bool) {
 	tmp.Close()
 	defer os.Remove(tmpPath)
 
-	cmd := exec.Command(bin, "draw", "-r", "120", "-o", tmpPath, pdfPath, "1")
+	cmd, cancel := epub.ConverterCommand(ctx, bin, "draw", "-r", "120", "-o", tmpPath, pdfPath, "1")
+	defer cancel()
 	if err := cmd.Run(); err != nil {
 		log.Printf("pdf cover extract: mutool draw failed for %q: %v", pdfPath, err)
 		return nil, false
@@ -2114,7 +2152,16 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, currentHash, err := s.store.GetUserByEmail(r.Context(), user.Email)
-	if err != nil || !auth.VerifyPassword(currentHash, req.CurrentPassword) {
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "current password is incorrect"})
+		return
+	}
+	ok, err := auth.VerifyPassword(r.Context(), currentHash, req.CurrentPassword)
+	if err != nil {
+		writePasswordHashError(w, err)
+		return
+	}
+	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "current password is incorrect"})
 		return
 	}
@@ -2122,12 +2169,16 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	newHash, err := auth.HashPassword(req.NewPassword)
+	newHash, err := auth.HashPassword(r.Context(), req.NewPassword)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "password hashing failed"})
+		writePasswordHashError(w, err)
 		return
 	}
-	if err := s.store.UpdatePassword(r.Context(), user.ID, newHash); err != nil {
+	if err := s.store.UpdatePasswordIfHash(r.Context(), user.ID, currentHash, newHash); err != nil {
+		if errors.Is(err, store.ErrCredentialChanged) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "current password is incorrect"})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to change password"})
 		return
 	}
@@ -2168,9 +2219,9 @@ func (s *Server) handleSetInitialPassword(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	newHash, err := auth.HashPassword(req.NewPassword)
+	newHash, err := auth.HashPassword(r.Context(), req.NewPassword)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "password hashing failed"})
+		writePasswordHashError(w, err)
 		return
 	}
 	if err := s.store.UpdatePassword(r.Context(), user.ID, newHash); err != nil {
@@ -2211,7 +2262,16 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	if hasPassword {
 		_, currentHash, err := s.store.GetUserByEmail(r.Context(), user.Email)
-		if err != nil || !auth.VerifyPassword(currentHash, req.Password) {
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "password is incorrect"})
+			return
+		}
+		ok, err := auth.VerifyPassword(r.Context(), currentHash, req.Password)
+		if err != nil {
+			writePasswordHashError(w, err)
+			return
+		}
+		if !ok {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "password is incorrect"})
 			return
 		}

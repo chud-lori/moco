@@ -1,11 +1,14 @@
 package server
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+
+	"moco/internal/auth"
 )
 
 const (
@@ -77,15 +80,27 @@ func (s *Server) rateLimited(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// clientIP trusts X-Real-IP only from a loopback or private peer, i.e. the local nginx.
+// writePasswordHashError answers 503 when every Argon2 slot stayed busy, 500 otherwise.
+func writePasswordHashError(w http.ResponseWriter, err error) {
+	if errors.Is(err, auth.ErrBusy) {
+		w.Header().Set("Retry-After", "5")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "server is busy, try again in a few seconds"})
+		return
+	}
+	writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "password hashing failed"})
+}
+
+// clientIP trusts CF-Connecting-IP, then X-Real-IP, only from a loopback or private peer, i.e. the local nginx.
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
 	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate()) {
-		if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" {
-			return real
+		for _, header := range []string{"CF-Connecting-IP", "X-Real-IP"} {
+			if real := strings.TrimSpace(r.Header.Get(header)); real != "" {
+				return real
+			}
 		}
 	}
 	return host
