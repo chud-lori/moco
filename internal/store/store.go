@@ -447,7 +447,7 @@ func (s *Store) ListBooks(ctx context.Context, userID string) ([]Book, error) {
 		SELECT b.id, b.user_id, b.title, b.author, b.format, b.visibility, u.email, u.display_name, b.storage_path, b.file_size, b.created_at, b.updated_at,
 		       b.last_opened_at, b.original_filename, b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 		FROM books b
-		JOIN users u ON u.id = b.user_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE b.user_id = ?
 		ORDER BY COALESCE(b.last_opened_at, b.updated_at) DESC`,
 		userID,
@@ -523,7 +523,7 @@ func (s *Store) ListPublicBooks(ctx context.Context, excludeUserID, search, sort
 			       b.last_opened_at, b.original_filename, b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 			FROM books_fts f
 			JOIN books b ON b.id = f.book_id
-			JOIN users u ON u.id = b.user_id
+			JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 			WHERE books_fts MATCH ? AND b.visibility = 'public'`
 		args = append(args, ftsQuery)
 	} else {
@@ -531,7 +531,7 @@ func (s *Store) ListPublicBooks(ctx context.Context, excludeUserID, search, sort
 			SELECT b.id, b.user_id, b.title, b.author, b.format, b.visibility, u.email, u.display_name, b.storage_path, b.file_size, b.created_at, b.updated_at,
 			       b.last_opened_at, b.original_filename, b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 			FROM books b
-			JOIN users u ON u.id = b.user_id
+			JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 			WHERE b.visibility = 'public'`
 	}
 	if excludeUserID != "" {
@@ -599,7 +599,7 @@ func (s *Store) GetBook(ctx context.Context, userID, id string) (Book, error) {
 		SELECT b.id, b.user_id, b.title, b.author, b.format, b.visibility, u.email, u.display_name, b.storage_path, b.file_size, b.created_at, b.updated_at,
 		       b.last_opened_at, b.original_filename, b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 		FROM books b
-		JOIN users u ON u.id = b.user_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE b.id = ? AND b.user_id = ?`,
 		id, userID,
 	).Scan(
@@ -634,7 +634,7 @@ func (s *Store) GetBookAny(ctx context.Context, id string) (Book, error) {
 		SELECT b.id, b.user_id, b.title, b.author, b.format, b.visibility, u.email, u.display_name, b.storage_path, b.file_size, b.created_at, b.updated_at,
 		       b.last_opened_at, b.original_filename, b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 		FROM books b
-		JOIN users u ON u.id = b.user_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE b.id = ?`,
 		id,
 	).Scan(
@@ -793,7 +793,7 @@ func (s *Store) ListInProgressBooks(ctx context.Context, userID string, limit in
 		SELECT b.id, b.user_id, b.title, b.author, b.format, b.visibility, u.email, u.display_name, b.storage_path, b.file_size, b.created_at, b.updated_at,
 		       b.last_opened_at, b.original_filename, b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 		FROM books b
-		JOIN users u ON u.id = b.user_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		JOIN reading_progress rp ON rp.book_id = b.id AND rp.user_id = ?
 		WHERE rp.progress_percent > 0.5 AND rp.progress_percent < 95
 		  AND (
@@ -921,6 +921,7 @@ func (s *Store) ListAllHighlights(ctx context.Context, userID string) ([]Highlig
 		       b.title, b.author, b.format
 		FROM highlights h
 		JOIN books b ON b.id = h.book_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE h.user_id = ?
 		ORDER BY h.created_at DESC`,
 		userID,
@@ -1258,7 +1259,7 @@ func (s *Store) ListBooksFiltered(ctx context.Context, opts BookFilter) ([]Book,
 		SELECT b.id, b.user_id, b.title, b.author, b.format, b.visibility, u.email, u.display_name, b.storage_path, b.file_size, b.created_at, b.updated_at,
 		       b.last_opened_at, b.original_filename, b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 		FROM books b
-		JOIN users u ON u.id = b.user_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE b.user_id = ?`
 	args := []any{opts.UserID}
 	if opts.Format != "" {
@@ -1318,6 +1319,7 @@ func (s *Store) SearchHighlights(ctx context.Context, userID, query, bookID stri
 		       b.title, b.author, b.format
 		FROM highlights h
 		JOIN books b ON b.id = h.book_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE h.user_id = ?`
 	args := []any{userID}
 	if bookID != "" {
@@ -1429,7 +1431,7 @@ func (s *Store) ListShares(ctx context.Context, bookID string) ([]Share, error) 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT s.book_id, s.shared_with_user_id, u.email, s.shared_by_user_id, s.created_at
 		FROM book_shares s
-		JOIN users u ON u.id = s.shared_with_user_id
+		JOIN users u ON u.id = s.shared_with_user_id AND u.delete_pending = 0
 		WHERE s.book_id = ?
 		ORDER BY s.created_at DESC`, bookID)
 	if err != nil {
@@ -1473,7 +1475,7 @@ func (s *Store) ListBooksSharedWithUser(ctx context.Context, userID string) ([]B
 		       b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 		FROM book_shares s
 		JOIN books b ON b.id = s.book_id
-		JOIN users u ON u.id = b.user_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE s.shared_with_user_id = ?
 		ORDER BY s.created_at DESC`, userID)
 	if err != nil {
@@ -1546,7 +1548,7 @@ func (s *Store) ListWishlist(ctx context.Context, userID string) ([]Book, error)
 		       b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 		FROM wishlist w
 		JOIN books b ON b.id = w.book_id
-		JOIN users u ON u.id = b.user_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE w.user_id = ?
 		  AND (b.visibility = 'public' OR b.user_id = w.user_id
 		       OR EXISTS (SELECT 1 FROM book_shares s WHERE s.book_id = b.id AND s.shared_with_user_id = w.user_id))

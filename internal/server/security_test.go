@@ -596,3 +596,49 @@ func TestAccountDeleteFinishesAfterStorageFailure(t *testing.T) {
 		t.Fatalf("account row remains after the pending delete was finished: %v", err)
 	}
 }
+
+func getBody(t *testing.T, client *http.Client, targetURL string) (int, string) {
+	t.Helper()
+	resp, err := client.Get(targetURL)
+	if err != nil {
+		t.Fatalf("get %s: %v", targetURL, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}
+
+func TestPendingDeleteHidesOwnersBooks(t *testing.T) {
+	t.Parallel()
+
+	owner, baseURL, _, flaky := newTestClientWithFlakyStorage(t)
+	signupUser(t, owner, baseURL, "pending-owner@example.com")
+	reader := newJarClient(t)
+	signupUser(t, reader, baseURL, "pending-reader@example.com")
+	publicID := uploadMultipart(t, owner, baseURL, map[string]string{"title": "PendingPublicTitle", "visibility": "public"}, "file", "pub.md", []byte("# Pub\n"))
+	sharedID := uploadMultipart(t, owner, baseURL, map[string]string{"title": "PendingSharedTitle", "visibility": "private"}, "file", "sh.md", []byte("# Sh\n"))
+	doJSON(t, owner, http.MethodPost, baseURL+"/api/v1/books/"+sharedID+"/shares", map[string]string{"email": "pending-reader@example.com"}, http.StatusOK).Body.Close()
+	doJSON(t, reader, http.MethodPost, baseURL+"/api/v1/wishlist/"+publicID, nil, http.StatusOK).Body.Close()
+
+	check := func(wantVisible bool) {
+		t.Helper()
+		for _, target := range []string{"/api/v1/books/public", "/api/v1/wishlist", "/feed.xml"} {
+			if _, body := getBody(t, reader, baseURL+target); strings.Contains(body, publicID) != wantVisible {
+				t.Fatalf("%s lists the public book = %v, want %v", target, !wantVisible, wantVisible)
+			}
+		}
+		if _, body := getBody(t, reader, baseURL+"/app"); strings.Contains(body, "PendingSharedTitle") != wantVisible {
+			t.Fatalf("dashboard lists the shared book = %v, want %v", !wantVisible, wantVisible)
+		}
+		for _, id := range []string{publicID, sharedID} {
+			if status, _ := getBody(t, reader, baseURL+"/api/v1/books/"+id+"/content"); (status == http.StatusOK) != wantVisible {
+				t.Fatalf("content of %s status = %d, want visible = %v", id, status, wantVisible)
+			}
+		}
+	}
+	check(true)
+
+	flaky.fail.Store(true)
+	doJSON(t, owner, http.MethodDelete, baseURL+"/api/v1/auth/me", map[string]string{"password": "verysecurepass"}, http.StatusAccepted).Body.Close()
+	check(false)
+}
