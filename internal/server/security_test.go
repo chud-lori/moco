@@ -411,3 +411,69 @@ func TestGeneratedCoverHidesAnonymousOwner(t *testing.T) {
 		t.Fatal("non-anonymous cover should still fall back to the owner name")
 	}
 }
+
+func TestSetInitialPasswordRefusesWhenAPasswordLandedFirst(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL, srv := newTestClientWithServer(t)
+	const email = "initial-race@example.com"
+	userID := signupUser(t, client, baseURL, email)
+	ctx := context.Background()
+	if err := srv.store.LinkGoogleSubResettingPassword(ctx, userID, "sub-initial"); err != nil {
+		t.Fatalf("link: %v", err)
+	}
+
+	if err := srv.store.SetPasswordIfEmpty(ctx, userID, "$argon2id$first"); err != nil {
+		t.Fatalf("first set: %v", err)
+	}
+	if err := srv.store.SetPasswordIfEmpty(ctx, userID, "$argon2id$second"); !errors.Is(err, store.ErrCredentialChanged) {
+		t.Fatalf("second set: err = %v, want ErrCredentialChanged", err)
+	}
+	if _, hash, err := srv.store.GetUserByEmail(ctx, email); err != nil || hash != "$argon2id$first" {
+		t.Fatalf("hash = %q, %v; the first write must stand", hash, err)
+	}
+}
+
+func TestDeleteAccountRefusesAfterCredentialChange(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL, srv := newTestClientWithServer(t)
+	const email = "delete-race@example.com"
+	userID := signupUser(t, client, baseURL, email)
+	ctx := context.Background()
+	_, verifiedHash, err := srv.store.GetUserByEmail(ctx, email)
+	if err != nil {
+		t.Fatalf("load hash: %v", err)
+	}
+
+	if err := srv.store.UpdatePasswordIfHash(ctx, userID, verifiedHash, "$argon2id$changed"); err != nil {
+		t.Fatalf("change password: %v", err)
+	}
+	if err := srv.store.DeleteUserIfPasswordHash(ctx, userID, verifiedHash); !errors.Is(err, store.ErrCredentialChanged) {
+		t.Fatalf("delete after password change: err = %v, want ErrCredentialChanged", err)
+	}
+
+	if err := srv.store.LinkGoogleSubResettingPassword(ctx, userID, "sub-delete"); err != nil {
+		t.Fatalf("link: %v", err)
+	}
+	if err := srv.store.DeleteUserIfPasswordHash(ctx, userID, "$argon2id$changed"); !errors.Is(err, store.ErrCredentialChanged) {
+		t.Fatalf("delete after Google link: err = %v, want ErrCredentialChanged", err)
+	}
+
+	if err := srv.store.SetPasswordIfEmpty(ctx, userID, "$argon2id$initial"); err != nil {
+		t.Fatalf("set initial password: %v", err)
+	}
+	if err := srv.store.DeleteUserIfPasswordHash(ctx, userID, ""); !errors.Is(err, store.ErrCredentialChanged) {
+		t.Fatalf("email-confirmed delete after password set: err = %v, want ErrCredentialChanged", err)
+	}
+	if _, err := srv.store.HasPassword(ctx, userID); err != nil {
+		t.Fatalf("account was deleted: %v", err)
+	}
+
+	if err := srv.store.DeleteUserIfPasswordHash(ctx, userID, "$argon2id$initial"); err != nil {
+		t.Fatalf("delete with current hash: %v", err)
+	}
+	if _, err := srv.store.HasPassword(ctx, userID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("account still present: %v", err)
+	}
+}

@@ -2224,7 +2224,11 @@ func (s *Server) handleSetInitialPassword(w http.ResponseWriter, r *http.Request
 		writePasswordHashError(w, err)
 		return
 	}
-	if err := s.store.UpdatePassword(r.Context(), user.ID, newHash); err != nil {
+	if err := s.store.SetPasswordIfEmpty(r.Context(), user.ID, newHash); err != nil {
+		if errors.Is(err, store.ErrCredentialChanged) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "account already has a password; use the change-password endpoint instead"})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to set password"})
 		return
 	}
@@ -2260,12 +2264,14 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to check account state"})
 		return
 	}
+	verifiedHash := ""
 	if hasPassword {
 		_, currentHash, err := s.store.GetUserByEmail(r.Context(), user.Email)
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "password is incorrect"})
 			return
 		}
+		verifiedHash = currentHash
 		ok, err := auth.VerifyPassword(r.Context(), currentHash, req.Password)
 		if err != nil {
 			writePasswordHashError(w, err)
@@ -2297,7 +2303,11 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to delete account files; try again"})
 		return
 	}
-	if err := s.store.DeleteUser(r.Context(), user.ID); err != nil {
+	if err := s.store.DeleteUserIfPasswordHash(r.Context(), user.ID, verifiedHash); err != nil {
+		if errors.Is(err, store.ErrCredentialChanged) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "account credentials changed; sign in again and retry"})
+			return
+		}
 		log.Printf("delete-account: DB delete for user %s failed after storage purge: %v", user.ID, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to delete account"})
 		return

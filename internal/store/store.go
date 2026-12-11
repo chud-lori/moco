@@ -987,17 +987,18 @@ func (s *Store) UpdateDisplayName(ctx context.Context, userID, name string) erro
 	return nil
 }
 
-func (s *Store) UpdatePassword(ctx context.Context, userID, newHash string) error {
+// SetPasswordIfEmpty sets the first password only while the account still has none.
+func (s *Store) SetPasswordIfEmpty(ctx context.Context, userID, newHash string) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`,
+		`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? AND password_hash = ''`,
 		newHash, now, userID)
 	if err != nil {
 		return err
 	}
 	rows, _ := res.RowsAffected()
 	if rows == 0 {
-		return ErrNotFound
+		return ErrCredentialChanged
 	}
 	return nil
 }
@@ -1018,15 +1019,16 @@ func (s *Store) UpdatePasswordIfHash(ctx context.Context, userID, currentHash, n
 	return nil
 }
 
-func (s *Store) DeleteUser(ctx context.Context, userID string) error {
+// DeleteUserIfPasswordHash deletes the user only while the hash still equals the verified one ("" for Google-only).
+func (s *Store) DeleteUserIfPasswordHash(ctx context.Context, userID, verifiedHash string) error {
 	// CASCADE handles sessions/books/highlights/bookmarks/book_tags.
-	res, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, userID)
+	res, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND password_hash = ?`, userID, verifiedHash)
 	if err != nil {
 		return err
 	}
 	rows, _ := res.RowsAffected()
 	if rows == 0 {
-		return ErrNotFound
+		return ErrCredentialChanged
 	}
 	return nil
 }
