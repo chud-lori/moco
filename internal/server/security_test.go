@@ -12,11 +12,15 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/textproto"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"moco/internal/auth"
+	"moco/internal/storage"
 	"moco/internal/store"
 )
 
@@ -449,31 +453,146 @@ func TestDeleteAccountRefusesAfterCredentialChange(t *testing.T) {
 	if err := srv.store.UpdatePasswordIfHash(ctx, userID, verifiedHash, "$argon2id$changed"); err != nil {
 		t.Fatalf("change password: %v", err)
 	}
-	if err := srv.store.DeleteUserIfPasswordHash(ctx, userID, verifiedHash); !errors.Is(err, store.ErrCredentialChanged) {
+	if err := srv.store.MarkUserDeletePendingIfPasswordHash(ctx, userID, verifiedHash); !errors.Is(err, store.ErrCredentialChanged) {
 		t.Fatalf("delete after password change: err = %v, want ErrCredentialChanged", err)
 	}
 
 	if err := srv.store.LinkGoogleSubResettingPassword(ctx, userID, "sub-delete"); err != nil {
 		t.Fatalf("link: %v", err)
 	}
-	if err := srv.store.DeleteUserIfPasswordHash(ctx, userID, "$argon2id$changed"); !errors.Is(err, store.ErrCredentialChanged) {
+	if err := srv.store.MarkUserDeletePendingIfPasswordHash(ctx, userID, "$argon2id$changed"); !errors.Is(err, store.ErrCredentialChanged) {
 		t.Fatalf("delete after Google link: err = %v, want ErrCredentialChanged", err)
 	}
 
 	if err := srv.store.SetPasswordIfEmpty(ctx, userID, "$argon2id$initial"); err != nil {
 		t.Fatalf("set initial password: %v", err)
 	}
-	if err := srv.store.DeleteUserIfPasswordHash(ctx, userID, ""); !errors.Is(err, store.ErrCredentialChanged) {
+	if err := srv.store.MarkUserDeletePendingIfPasswordHash(ctx, userID, ""); !errors.Is(err, store.ErrCredentialChanged) {
 		t.Fatalf("email-confirmed delete after password set: err = %v, want ErrCredentialChanged", err)
 	}
 	if _, err := srv.store.HasPassword(ctx, userID); err != nil {
 		t.Fatalf("account was deleted: %v", err)
 	}
 
-	if err := srv.store.DeleteUserIfPasswordHash(ctx, userID, "$argon2id$initial"); err != nil {
-		t.Fatalf("delete with current hash: %v", err)
+	if err := srv.store.MarkUserDeletePendingIfPasswordHash(ctx, userID, "$argon2id$initial"); err != nil {
+		t.Fatalf("mark with current hash: %v", err)
+	}
+	if err := srv.store.DeletePendingUser(ctx, userID); err != nil {
+		t.Fatalf("delete pending: %v", err)
 	}
 	if _, err := srv.store.HasPassword(ctx, userID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("account still present: %v", err)
+	}
+}
+
+type flakyStorage struct {
+	storage.Backend
+	fail atomic.Bool
+}
+
+func (f *flakyStorage) DeletePrefix(ctx context.Context, prefix string) error {
+	if f.fail.Load() {
+		return errors.New("storage unavailable")
+	}
+	return f.Backend.DeletePrefix(ctx, prefix)
+}
+
+func newTestClientWithFlakyStorage(t *testing.T) (*http.Client, string, *Server, *flakyStorage) {
+	t.Helper()
+	dataDir := t.TempDir()
+	flaky := &flakyStorage{Backend: storage.NewLocal(dataDir)}
+	srv := New(Config{
+		DataDir:    dataDir,
+		DBPath:     filepath.Join(dataDir, "moco.sqlite"),
+		CookieName: "moco_session",
+		Storage:    flaky,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return newJarClient(t), ts.URL, srv, flaky
+}
+
+func userHasFiles(t *testing.T, srv *Server, userID string) bool {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(srv.cfg.DataDir, "books", userID))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read user files: %v", err)
+	}
+	return len(entries) > 0
+}
+
+func TestRefusedAccountDeleteKeepsFiles(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL, srv := newTestClientWithServer(t)
+	const email = "refused-delete@example.com"
+	userID := signupUser(t, client, baseURL, email)
+	uploadMultipart(t, client, baseURL, map[string]string{"title": "Kept"}, "file", "k.md", []byte("# K\n"))
+	ctx := context.Background()
+	_, verifiedHash, err := srv.store.GetUserByEmail(ctx, email)
+	if err != nil {
+		t.Fatalf("load hash: %v", err)
+	}
+	if err := srv.store.UpdatePasswordIfHash(ctx, userID, verifiedHash, "$argon2id$changed"); err != nil {
+		t.Fatalf("change password: %v", err)
+	}
+
+	if err := srv.deleteAccount(ctx, userID, verifiedHash); !errors.Is(err, store.ErrCredentialChanged) {
+		t.Fatalf("delete with stale hash: err = %v, want ErrCredentialChanged", err)
+	}
+	if !userHasFiles(t, srv, userID) {
+		t.Fatal("a refused delete removed the account's files")
+	}
+	if _, err := srv.store.GetUserByID(ctx, userID); err != nil {
+		t.Fatalf("account is no longer usable after a refused delete: %v", err)
+	}
+}
+
+func TestAccountDeleteRemovesFilesAndRow(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL, srv := newTestClientWithServer(t)
+	userID := signupUser(t, client, baseURL, "accepted-delete@example.com")
+	uploadMultipart(t, client, baseURL, map[string]string{"title": "Gone"}, "file", "g.md", []byte("# G\n"))
+	if !userHasFiles(t, srv, userID) {
+		t.Fatal("upload stored no files")
+	}
+
+	doJSON(t, client, http.MethodDelete, baseURL+"/api/v1/auth/me", map[string]string{"password": "verysecurepass"}, http.StatusOK).Body.Close()
+	if userHasFiles(t, srv, userID) {
+		t.Fatal("files remain after an accepted delete")
+	}
+	if _, err := srv.store.HasPassword(context.Background(), userID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("account row remains: %v", err)
+	}
+}
+
+func TestAccountDeleteFinishesAfterStorageFailure(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL, srv, flaky := newTestClientWithFlakyStorage(t)
+	const email = "pending-delete@example.com"
+	userID := signupUser(t, client, baseURL, email)
+	uploadMultipart(t, client, baseURL, map[string]string{"title": "Pending"}, "file", "p.md", []byte("# P\n"))
+	staleSession := newJarClient(t)
+	seedCSRFCookie(t, staleSession, baseURL)
+	doJSON(t, staleSession, http.MethodPost, baseURL+"/api/v1/auth/login", map[string]string{
+		"email": email, "password": "verysecurepass",
+	}, http.StatusOK).Body.Close()
+
+	flaky.fail.Store(true)
+	doJSON(t, client, http.MethodDelete, baseURL+"/api/v1/auth/me", map[string]string{"password": "verysecurepass"}, http.StatusAccepted).Body.Close()
+	doJSON(t, newLoggedOutClient(t, baseURL), http.MethodPost, baseURL+"/api/v1/auth/login", map[string]string{
+		"email": email, "password": "verysecurepass",
+	}, http.StatusUnauthorized).Body.Close()
+	doJSON(t, staleSession, http.MethodGet, baseURL+"/api/v1/auth/me", nil, http.StatusUnauthorized).Body.Close()
+
+	flaky.fail.Store(false)
+	srv.finishPendingAccountDeletions(context.Background())
+	if userHasFiles(t, srv, userID) {
+		t.Fatal("files remain after the pending delete was finished")
+	}
+	if _, err := srv.store.HasPassword(context.Background(), userID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("account row remains after the pending delete was finished: %v", err)
 	}
 }

@@ -216,7 +216,7 @@ func (s *Store) GetUserByEmail(ctx context.Context, email string) (User, string,
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, email, password_hash, created_at, updated_at, display_name, anonymous_owner
 		FROM users
-		WHERE email = ?`,
+		WHERE email = ? AND delete_pending = 0`,
 		strings.ToLower(strings.TrimSpace(email)),
 	)
 
@@ -255,7 +255,7 @@ func (s *Store) GetUserByGoogleSub(ctx context.Context, sub string) (User, error
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, email, password_hash, created_at, updated_at, display_name, anonymous_owner
 		FROM users
-		WHERE google_sub = ?`, sub)
+		WHERE google_sub = ? AND delete_pending = 0`, sub)
 	user, _, err := scanUser(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -313,7 +313,7 @@ func (s *Store) GetUserByID(ctx context.Context, id string) (User, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, email, password_hash, created_at, updated_at, display_name, anonymous_owner
 		FROM users
-		WHERE id = ?`,
+		WHERE id = ? AND delete_pending = 0`,
 		id,
 	)
 
@@ -342,7 +342,7 @@ func (s *Store) CreateSessionIfPasswordHash(ctx context.Context, id, userID, raw
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at)
 		SELECT ?, ?, ?, ?, ?
-		WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND password_hash = ? AND password_hash != '')`,
+		WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND password_hash = ? AND password_hash != '' AND delete_pending = 0)`,
 		id, userID, hashToken(rawToken), expiresAt.UTC().Format(time.RFC3339Nano), now.UTC().Format(time.RFC3339Nano),
 		userID, passwordHash,
 	)
@@ -1019,10 +1019,12 @@ func (s *Store) UpdatePasswordIfHash(ctx context.Context, userID, currentHash, n
 	return nil
 }
 
-// DeleteUserIfPasswordHash deletes the user only while the hash still equals the verified one ("" for Google-only).
-func (s *Store) DeleteUserIfPasswordHash(ctx context.Context, userID, verifiedHash string) error {
-	// CASCADE handles sessions/books/highlights/bookmarks/book_tags.
-	res, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND password_hash = ?`, userID, verifiedHash)
+// MarkUserDeletePendingIfPasswordHash locks the account for deletion only while the hash still equals the verified one ("" for Google-only).
+func (s *Store) MarkUserDeletePendingIfPasswordHash(ctx context.Context, userID, verifiedHash string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE users SET delete_pending = 1, updated_at = ? WHERE id = ? AND password_hash = ? AND delete_pending = 0`,
+		now, userID, verifiedHash)
 	if err != nil {
 		return err
 	}
@@ -1031,6 +1033,31 @@ func (s *Store) DeleteUserIfPasswordHash(ctx context.Context, userID, verifiedHa
 		return ErrCredentialChanged
 	}
 	return nil
+}
+
+// DeletePendingUser removes an account already marked by MarkUserDeletePendingIfPasswordHash.
+func (s *Store) DeletePendingUser(ctx context.Context, userID string) error {
+	// CASCADE handles sessions/books/highlights/bookmarks/book_tags.
+	_, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND delete_pending = 1`, userID)
+	return err
+}
+
+// ListDeletePendingUserIDs returns accounts whose deletion has not finished.
+func (s *Store) ListDeletePendingUserIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM users WHERE delete_pending = 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // ----- Tags -----

@@ -104,6 +104,7 @@ func New(cfg Config) *Server {
 	s.templates = template.Must(template.New("").Funcs(templateFuncs()).ParseFS(embeddedFiles, "web/templates/*.html"))
 	s.routes()
 	go runTempCleanupWorker(context.Background())
+	go s.runPendingAccountDeletionWorker(context.Background())
 	return s
 }
 
@@ -2289,28 +2290,18 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Storage cleanup BEFORE the DB row, not after. There's no
-	// distributed transaction across SQLite + R2; the question is which
-	// kind of inconsistency is recoverable. Old order (DB → storage):
-	// storage failure leaves orphaned objects in R2 with no DB row
-	// pointing at them — unreachable, permanent leak. New order
-	// (storage → DB): storage failure aborts the whole delete, user
-	// retries; if storage succeeds and the DB delete then fails (very
-	// rare), the rows can still be reached and re-deleted on retry.
-	// Recoverable beats permanent.
-	if err := s.storage.DeletePrefix(r.Context(), fmt.Sprintf("books/%s/", user.ID)); err != nil {
-		log.Printf("delete-account: storage cleanup for user %s failed: %v", user.ID, err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to delete account files; try again"})
-		return
-	}
-	if err := s.store.DeleteUserIfPasswordHash(r.Context(), user.ID, verifiedHash); err != nil {
-		if errors.Is(err, store.ErrCredentialChanged) {
+	status := http.StatusOK
+	if err := s.deleteAccount(r.Context(), user.ID, verifiedHash); err != nil {
+		switch {
+		case errors.Is(err, store.ErrCredentialChanged):
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "account credentials changed; sign in again and retry"})
 			return
+		case errors.Is(err, errAccountDeletionPending):
+			status = http.StatusAccepted
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to delete account"})
+			return
 		}
-		log.Printf("delete-account: DB delete for user %s failed after storage purge: %v", user.ID, err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to delete account"})
-		return
 	}
 
 	// Drop the session cookie.
@@ -2322,7 +2313,56 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   -1,
 		SameSite: http.SameSiteLaxMode,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, status, map[string]any{"ok": true})
+}
+
+var errAccountDeletionPending = errors.New("account deletion pending")
+
+// deleteAccount locks the account before touching files, so a refused delete keeps everything.
+func (s *Server) deleteAccount(ctx context.Context, userID, verifiedHash string) error {
+	if err := s.store.MarkUserDeletePendingIfPasswordHash(ctx, userID, verifiedHash); err != nil {
+		return err
+	}
+	if err := s.finishAccountDeletion(ctx, userID); err != nil {
+		log.Printf("delete-account: user %s left pending for the sweep: %v", userID, err)
+		return errAccountDeletionPending
+	}
+	return nil
+}
+
+// finishAccountDeletion removes files before the row so a failure leaves the pending row for a retry.
+func (s *Server) finishAccountDeletion(ctx context.Context, userID string) error {
+	if err := s.storage.DeletePrefix(ctx, fmt.Sprintf("books/%s/", userID)); err != nil {
+		return fmt.Errorf("storage cleanup: %w", err)
+	}
+	return s.store.DeletePendingUser(ctx, userID)
+}
+
+func (s *Server) finishPendingAccountDeletions(ctx context.Context) {
+	ids, err := s.store.ListDeletePendingUserIDs(ctx)
+	if err != nil {
+		log.Printf("pending account deletions: list failed: %v", err)
+		return
+	}
+	for _, id := range ids {
+		if err := s.finishAccountDeletion(ctx, id); err != nil {
+			log.Printf("pending account deletions: user %s: %v", id, err)
+		}
+	}
+}
+
+func (s *Server) runPendingAccountDeletionWorker(ctx context.Context) {
+	s.finishPendingAccountDeletions(ctx)
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.finishPendingAccountDeletions(ctx)
+		}
+	}
 }
 
 // ----- Tags -----
