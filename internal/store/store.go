@@ -216,7 +216,7 @@ func (s *Store) GetUserByEmail(ctx context.Context, email string) (User, string,
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, email, password_hash, created_at, updated_at, display_name, anonymous_owner
 		FROM users
-		WHERE email = ?`,
+		WHERE email = ? AND delete_pending = 0`,
 		strings.ToLower(strings.TrimSpace(email)),
 	)
 
@@ -255,7 +255,7 @@ func (s *Store) GetUserByGoogleSub(ctx context.Context, sub string) (User, error
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, email, password_hash, created_at, updated_at, display_name, anonymous_owner
 		FROM users
-		WHERE google_sub = ?`, sub)
+		WHERE google_sub = ? AND delete_pending = 0`, sub)
 	user, _, err := scanUser(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -313,7 +313,7 @@ func (s *Store) GetUserByID(ctx context.Context, id string) (User, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, email, password_hash, created_at, updated_at, display_name, anonymous_owner
 		FROM users
-		WHERE id = ?`,
+		WHERE id = ? AND delete_pending = 0`,
 		id,
 	)
 
@@ -342,7 +342,7 @@ func (s *Store) CreateSessionIfPasswordHash(ctx context.Context, id, userID, raw
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at)
 		SELECT ?, ?, ?, ?, ?
-		WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND password_hash = ? AND password_hash != '')`,
+		WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND password_hash = ? AND password_hash != '' AND delete_pending = 0)`,
 		id, userID, hashToken(rawToken), expiresAt.UTC().Format(time.RFC3339Nano), now.UTC().Format(time.RFC3339Nano),
 		userID, passwordHash,
 	)
@@ -447,7 +447,7 @@ func (s *Store) ListBooks(ctx context.Context, userID string) ([]Book, error) {
 		SELECT b.id, b.user_id, b.title, b.author, b.format, b.visibility, u.email, u.display_name, b.storage_path, b.file_size, b.created_at, b.updated_at,
 		       b.last_opened_at, b.original_filename, b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 		FROM books b
-		JOIN users u ON u.id = b.user_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE b.user_id = ?
 		ORDER BY COALESCE(b.last_opened_at, b.updated_at) DESC`,
 		userID,
@@ -523,7 +523,7 @@ func (s *Store) ListPublicBooks(ctx context.Context, excludeUserID, search, sort
 			       b.last_opened_at, b.original_filename, b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 			FROM books_fts f
 			JOIN books b ON b.id = f.book_id
-			JOIN users u ON u.id = b.user_id
+			JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 			WHERE books_fts MATCH ? AND b.visibility = 'public'`
 		args = append(args, ftsQuery)
 	} else {
@@ -531,7 +531,7 @@ func (s *Store) ListPublicBooks(ctx context.Context, excludeUserID, search, sort
 			SELECT b.id, b.user_id, b.title, b.author, b.format, b.visibility, u.email, u.display_name, b.storage_path, b.file_size, b.created_at, b.updated_at,
 			       b.last_opened_at, b.original_filename, b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 			FROM books b
-			JOIN users u ON u.id = b.user_id
+			JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 			WHERE b.visibility = 'public'`
 	}
 	if excludeUserID != "" {
@@ -599,7 +599,7 @@ func (s *Store) GetBook(ctx context.Context, userID, id string) (Book, error) {
 		SELECT b.id, b.user_id, b.title, b.author, b.format, b.visibility, u.email, u.display_name, b.storage_path, b.file_size, b.created_at, b.updated_at,
 		       b.last_opened_at, b.original_filename, b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 		FROM books b
-		JOIN users u ON u.id = b.user_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE b.id = ? AND b.user_id = ?`,
 		id, userID,
 	).Scan(
@@ -634,7 +634,7 @@ func (s *Store) GetBookAny(ctx context.Context, id string) (Book, error) {
 		SELECT b.id, b.user_id, b.title, b.author, b.format, b.visibility, u.email, u.display_name, b.storage_path, b.file_size, b.created_at, b.updated_at,
 		       b.last_opened_at, b.original_filename, b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 		FROM books b
-		JOIN users u ON u.id = b.user_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE b.id = ?`,
 		id,
 	).Scan(
@@ -793,7 +793,7 @@ func (s *Store) ListInProgressBooks(ctx context.Context, userID string, limit in
 		SELECT b.id, b.user_id, b.title, b.author, b.format, b.visibility, u.email, u.display_name, b.storage_path, b.file_size, b.created_at, b.updated_at,
 		       b.last_opened_at, b.original_filename, b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 		FROM books b
-		JOIN users u ON u.id = b.user_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		JOIN reading_progress rp ON rp.book_id = b.id AND rp.user_id = ?
 		WHERE rp.progress_percent > 0.5 AND rp.progress_percent < 95
 		  AND (
@@ -921,6 +921,7 @@ func (s *Store) ListAllHighlights(ctx context.Context, userID string) ([]Highlig
 		       b.title, b.author, b.format
 		FROM highlights h
 		JOIN books b ON b.id = h.book_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE h.user_id = ?
 		ORDER BY h.created_at DESC`,
 		userID,
@@ -1019,10 +1020,12 @@ func (s *Store) UpdatePasswordIfHash(ctx context.Context, userID, currentHash, n
 	return nil
 }
 
-// DeleteUserIfPasswordHash deletes the user only while the hash still equals the verified one ("" for Google-only).
-func (s *Store) DeleteUserIfPasswordHash(ctx context.Context, userID, verifiedHash string) error {
-	// CASCADE handles sessions/books/highlights/bookmarks/book_tags.
-	res, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND password_hash = ?`, userID, verifiedHash)
+// MarkUserDeletePendingIfPasswordHash locks the account for deletion only while the hash still equals the verified one ("" for Google-only).
+func (s *Store) MarkUserDeletePendingIfPasswordHash(ctx context.Context, userID, verifiedHash string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE users SET delete_pending = 1, updated_at = ? WHERE id = ? AND password_hash = ? AND delete_pending = 0`,
+		now, userID, verifiedHash)
 	if err != nil {
 		return err
 	}
@@ -1031,6 +1034,31 @@ func (s *Store) DeleteUserIfPasswordHash(ctx context.Context, userID, verifiedHa
 		return ErrCredentialChanged
 	}
 	return nil
+}
+
+// DeletePendingUser removes an account already marked by MarkUserDeletePendingIfPasswordHash.
+func (s *Store) DeletePendingUser(ctx context.Context, userID string) error {
+	// CASCADE handles sessions/books/highlights/bookmarks/book_tags.
+	_, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND delete_pending = 1`, userID)
+	return err
+}
+
+// ListDeletePendingUserIDs returns accounts whose deletion has not finished.
+func (s *Store) ListDeletePendingUserIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM users WHERE delete_pending = 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // ----- Tags -----
@@ -1231,7 +1259,7 @@ func (s *Store) ListBooksFiltered(ctx context.Context, opts BookFilter) ([]Book,
 		SELECT b.id, b.user_id, b.title, b.author, b.format, b.visibility, u.email, u.display_name, b.storage_path, b.file_size, b.created_at, b.updated_at,
 		       b.last_opened_at, b.original_filename, b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 		FROM books b
-		JOIN users u ON u.id = b.user_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE b.user_id = ?`
 	args := []any{opts.UserID}
 	if opts.Format != "" {
@@ -1291,6 +1319,7 @@ func (s *Store) SearchHighlights(ctx context.Context, userID, query, bookID stri
 		       b.title, b.author, b.format
 		FROM highlights h
 		JOIN books b ON b.id = h.book_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE h.user_id = ?`
 	args := []any{userID}
 	if bookID != "" {
@@ -1402,7 +1431,7 @@ func (s *Store) ListShares(ctx context.Context, bookID string) ([]Share, error) 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT s.book_id, s.shared_with_user_id, u.email, s.shared_by_user_id, s.created_at
 		FROM book_shares s
-		JOIN users u ON u.id = s.shared_with_user_id
+		JOIN users u ON u.id = s.shared_with_user_id AND u.delete_pending = 0
 		WHERE s.book_id = ?
 		ORDER BY s.created_at DESC`, bookID)
 	if err != nil {
@@ -1446,7 +1475,7 @@ func (s *Store) ListBooksSharedWithUser(ctx context.Context, userID string) ([]B
 		       b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 		FROM book_shares s
 		JOIN books b ON b.id = s.book_id
-		JOIN users u ON u.id = b.user_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE s.shared_with_user_id = ?
 		ORDER BY s.created_at DESC`, userID)
 	if err != nil {
@@ -1519,7 +1548,7 @@ func (s *Store) ListWishlist(ctx context.Context, userID string) ([]Book, error)
 		       b.mime_type, b.derived_epub_path, b.reading_minutes, b.cover_path, u.anonymous_owner, b.total_pages, b.description
 		FROM wishlist w
 		JOIN books b ON b.id = w.book_id
-		JOIN users u ON u.id = b.user_id
+		JOIN users u ON u.id = b.user_id AND u.delete_pending = 0
 		WHERE w.user_id = ?
 		  AND (b.visibility = 'public' OR b.user_id = w.user_id
 		       OR EXISTS (SELECT 1 FROM book_shares s WHERE s.book_id = b.id AND s.shared_with_user_id = w.user_id))
