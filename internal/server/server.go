@@ -1174,12 +1174,12 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 		UploadKey:        uploadKey,
 	}
 	if err := s.store.CreateBook(r.Context(), book); err != nil {
+		// No row points at this upload's files; the context may already be cancelled by a dropped client.
+		prefix := strings.TrimSuffix(keyForBook(user.ID, bookID, ""), "/")
+		if err := s.storage.DeletePrefix(context.WithoutCancel(r.Context()), prefix); err != nil {
+			log.Printf("upload %s: storage cleanup under %q failed: %v", bookID, prefix, err)
+		}
 		if errors.Is(err, store.ErrDuplicateUploadKey) {
-			// A concurrent request with the same key won the insert; drop this one's files.
-			prefix := strings.TrimSuffix(keyForBook(user.ID, bookID, ""), "/")
-			if err := s.storage.DeletePrefix(r.Context(), prefix); err != nil {
-				log.Printf("upload %s: storage cleanup under %q failed: %v", bookID, prefix, err)
-			}
 			if existing, err := s.store.GetBookByUploadKey(r.Context(), user.ID, uploadKey); err == nil {
 				writeExistingUpload(w, existing)
 				return

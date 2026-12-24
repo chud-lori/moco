@@ -263,3 +263,82 @@ func TestStoreRejectsDuplicateUploadKey(t *testing.T) {
 		t.Fatalf("second keyless insert: %v", err)
 	}
 }
+
+// cancelStorage reports when the original file lands, waits for the request to be cancelled, and refuses cleanup on a cancelled context.
+type cancelStorage struct {
+	storage.Backend
+	arrived chan struct{}
+	cleaned chan error
+}
+
+func (c *cancelStorage) Put(ctx context.Context, key string, body io.Reader, contentType string, size int64) error {
+	if strings.Contains(key, "/original.") {
+		close(c.arrived)
+		select {
+		case <-ctx.Done():
+		case <-time.After(10 * time.Second):
+			return errors.New("request was not cancelled")
+		}
+	}
+	return c.Backend.Put(context.WithoutCancel(ctx), key, body, contentType, size)
+}
+
+func (c *cancelStorage) DeletePrefix(ctx context.Context, prefix string) error {
+	err := ctx.Err()
+	if err == nil {
+		err = c.Backend.DeletePrefix(ctx, prefix)
+	}
+	c.cleaned <- err
+	return err
+}
+
+func TestCancelledUploadLeavesNoFiles(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	backend := &cancelStorage{Backend: storage.NewLocal(dataDir), arrived: make(chan struct{}), cleaned: make(chan error, 1)}
+	srv := New(Config{
+		DataDir:    dataDir,
+		DBPath:     filepath.Join(dataDir, "moco.sqlite"),
+		CookieName: "moco_session",
+		Storage:    backend,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	client := newJarClient(t)
+	userID := signupUser(t, client, ts.URL, "idem-cancel@example.com")
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, _ := writer.CreateFormFile("file", "gone.md")
+	_, _ = part.Write([]byte("# Gone\n"))
+	_ = writer.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/books/upload", &body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("X-CSRF-Token", csrfToken(t, client, ts.URL))
+	go func() {
+		<-backend.arrived
+		cancel()
+	}()
+	if resp, err := client.Do(req); err == nil {
+		resp.Body.Close()
+		t.Fatalf("request finished with %d, want it cancelled", resp.StatusCode)
+	}
+
+	select {
+	case err := <-backend.cleaned:
+		if err != nil {
+			t.Fatalf("cleanup: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("handler never cleaned up the cancelled upload")
+	}
+	if n := countUserBooks(t, srv, userID); n != 0 {
+		t.Fatalf("books = %d, want 0", n)
+	}
+	if n := countBookDirs(t, srv, userID); n != 0 {
+		t.Fatalf("book storage dirs = %d, want 0", n)
+	}
+}

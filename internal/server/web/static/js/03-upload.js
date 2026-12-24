@@ -4,16 +4,25 @@ function uploadRetryDelayMs(attempt) {
   return [2000, 5000, 15000][attempt] ?? 30000;
 }
 
-// Repeats send() while it resolves { kind: "network" }; any server response or abort ends the loop.
-async function sendUploadWithRetry(send, { isOnline, waitOnline, sleep, onWaiting, signal }) {
+const UPLOAD_MAX_ONLINE_FAILURES = 3;
+const UPLOAD_RETRY_WINDOW_MS = 10 * 60 * 1000;
+
+// Repeats send() while it resolves { kind: "network" }; gives up as { kind: "failed" } when retrying looks hopeless.
+async function sendUploadWithRetry(send, { isOnline, waitOnline, sleep, onWaiting, now, signal }) {
+  const deadline = now() + UPLOAD_RETRY_WINDOW_MS;
+  let onlineFailures = 0;
   for (let attempt = 0; ; attempt++) {
     const result = await send();
     if (result.kind !== "network") return result;
     if (signal.aborted) return { kind: "aborted" };
+    // Failing while the browser says it is online points at the file or the server, not the connection.
+    onlineFailures = isOnline() ? onlineFailures + 1 : 0;
+    if (onlineFailures >= UPLOAD_MAX_ONLINE_FAILURES) return { kind: "failed" };
     onWaiting(attempt);
     do {
-      if (!isOnline()) await waitOnline(signal);
+      if (!isOnline()) await waitOnline(signal, deadline - now());
       if (signal.aborted) return { kind: "aborted" };
+      if (now() >= deadline) return { kind: "failed" };
       await sleep(uploadRetryDelayMs(attempt), signal);
       if (signal.aborted) return { kind: "aborted" };
     } while (!isOnline());
@@ -561,9 +570,7 @@ if (uploadForm) {
     const sendOnce = () => new Promise((resolve) => {
       const xhr = new XMLHttpRequest();
       currentXhr = xhr;
-      let dropped = false;
-      // Some browsers leave a stalled XHR open when the network goes away.
-      const onOffline = () => { dropped = true; xhr.abort(); };
+      const onOffline = () => setMessage(message, "Waiting for connection…");
       window.addEventListener("offline", onOffline);
       const finish = (result) => {
         window.removeEventListener("offline", onOffline);
@@ -594,7 +601,7 @@ if (uploadForm) {
       });
       xhr.addEventListener("load", () => finish({ kind: "response", status: xhr.status, data: xhr.response || {} }));
       xhr.addEventListener("error", () => finish({ kind: "network" }));
-      xhr.addEventListener("abort", () => finish({ kind: dropped ? "network" : "aborted" }));
+      xhr.addEventListener("abort", () => finish({ kind: "aborted" }));
       xhr.send(formData);
     });
 
@@ -612,7 +619,8 @@ if (uploadForm) {
 
     const result = await sendUploadWithRetry(sendOnce, {
       isOnline: () => navigator.onLine,
-      waitOnline: (signal) => new Promise((resolve) => {
+      waitOnline: (signal, ms) => new Promise((resolve) => {
+        setTimeout(resolve, ms);
         window.addEventListener("online", resolve, { once: true });
         signal.addEventListener("abort", resolve, { once: true });
       }),
@@ -621,6 +629,7 @@ if (uploadForm) {
         signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
       }),
       onWaiting: () => setMessage(message, "Waiting for connection…"),
+      now: () => Date.now(),
       signal: controller.signal,
     });
 
@@ -632,6 +641,13 @@ if (uploadForm) {
       progressEl.classList.remove("is-active");
       setButtonLoading(submitBtn, false);
       setMessage(message, "Upload cancelled.", "error");
+      return;
+    }
+    if (result.kind === "failed") {
+      progressEl.classList.remove("is-active");
+      setButtonLoading(submitBtn, false);
+      setMessage(message, "Upload failed. Pick the file again.", "error");
+      toast("Upload failed. Pick the file again.", "error");
       return;
     }
     const ok = result.status >= 200 && result.status < 300;

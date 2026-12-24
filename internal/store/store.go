@@ -137,8 +137,7 @@ type Highlight struct {
 }
 
 func Open(ctx context.Context, path string) (*Store, error) {
-	// The PRAGMA list below reaches one pooled connection; the DSN sets busy_timeout on every one.
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", withBusyTimeout(path))
 	if err != nil {
 		return nil, err
 	}
@@ -160,6 +159,15 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	}
 
 	return s, nil
+}
+
+// withBusyTimeout adds busy_timeout to the DSN, since the PRAGMA list in Open reaches only one pooled connection.
+func withBusyTimeout(path string) string {
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	return path + sep + "_pragma=busy_timeout(5000)"
 }
 
 func (s *Store) Close() error {
