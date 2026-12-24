@@ -24,6 +24,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -112,7 +113,8 @@ func New(cfg Config) *Server {
 
 // serveBackendObject streams an object from the storage backend to the
 // response. For the local backend it short-circuits to http.ServeFile (which
-// supports range requests, useful for pdf.js). For remote backends it does a
+// supports range requests, useful for pdf.js). Remote backends that support
+// ranged reads answer a single byte range with 206; otherwise it does a
 // simple streaming Get.
 func (s *Server) serveBackendObject(w http.ResponseWriter, r *http.Request, key, contentType, filename string) {
 	if contentType != "" {
@@ -126,6 +128,12 @@ func (s *Server) serveBackendObject(w http.ResponseWriter, r *http.Request, key,
 		http.ServeFile(w, r, path)
 		return
 	}
+	if rg := storage.RangeGetterOf(s.storage); rg != nil {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if s.serveBackendRange(w, r, rg, key) {
+			return
+		}
+	}
 	rc, err := s.storage.Get(r.Context(), key)
 	if err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -136,6 +144,86 @@ func (s *Server) serveBackendObject(w http.ResponseWriter, r *http.Request, key,
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
 	}
 	_, _ = io.Copy(w, rc)
+}
+
+// serveBackendRange answers 206 or 416, or returns false so the caller sends the full object.
+func (s *Server) serveBackendRange(w http.ResponseWriter, r *http.Request, rg storage.RangeGetter, key string) bool {
+	header := r.Header.Get("Range")
+	// No validators are sent, so an If-Range can never match and the full body is due.
+	if header == "" || r.Header.Get("If-Range") != "" {
+		return false
+	}
+	size, ok, err := s.storage.Stat(r.Context(), key)
+	if err != nil || !ok {
+		return false
+	}
+	start, end, result := parseByteRange(header, size)
+	switch result {
+	case byteRangeUnsatisfiable:
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+		http.Error(w, "requested range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+		return true
+	case byteRangeIgnore:
+		return false
+	}
+	rc, err := rg.GetRange(r.Context(), key, start, end)
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return true
+	}
+	defer rc.Close()
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+	w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+	w.WriteHeader(http.StatusPartialContent)
+	_, _ = io.Copy(w, rc)
+	return true
+}
+
+type byteRangeResult int
+
+const (
+	byteRangeIgnore byteRangeResult = iota
+	byteRangeOK
+	byteRangeUnsatisfiable
+)
+
+// parseByteRange ignores multi-range and malformed headers so they get a full 200.
+func parseByteRange(header string, size int64) (start, end int64, result byteRangeResult) {
+	spec, found := strings.CutPrefix(header, "bytes=")
+	if !found || strings.Contains(spec, ",") {
+		return 0, 0, byteRangeIgnore
+	}
+	first, last, found := strings.Cut(strings.TrimSpace(spec), "-")
+	if !found {
+		return 0, 0, byteRangeIgnore
+	}
+	if first == "" {
+		n, err := strconv.ParseUint(last, 10, 63)
+		if err != nil {
+			return 0, 0, byteRangeIgnore
+		}
+		if n == 0 || size == 0 {
+			return 0, 0, byteRangeUnsatisfiable
+		}
+		suffix := min(int64(n), size)
+		return size - suffix, size - 1, byteRangeOK
+	}
+	a, err := strconv.ParseUint(first, 10, 63)
+	if err != nil {
+		return 0, 0, byteRangeIgnore
+	}
+	start, end = int64(a), size-1
+	if last != "" {
+		b, err := strconv.ParseUint(last, 10, 63)
+		if err != nil || b < a {
+			return 0, 0, byteRangeIgnore
+		}
+		end = min(int64(b), size-1)
+	}
+	if start >= size {
+		return 0, 0, byteRangeUnsatisfiable
+	}
+	return start, end, byteRangeOK
 }
 
 // keyForBook returns the canonical storage key for a piece of a book.
