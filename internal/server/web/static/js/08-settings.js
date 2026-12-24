@@ -119,6 +119,7 @@ if (deleteAccountForm) {
       body: "This permanently removes your account, all uploaded books, highlights, bookmarks, and tags. This cannot be undone.",
       confirmLabel: "Delete account",
       danger: true,
+      link: { href: "/api/v1/me/export", label: "Download your data first", download: true },
     });
     if (!confirmed) return;
     const data = new FormData(deleteAccountForm);
