@@ -64,9 +64,9 @@ func (s *Server) handleExportAccount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
 		return
 	}
-	if !s.exportLimiter.allow(user.ID) {
-		w.Header().Set("Retry-After", strconv.Itoa(int(exportRefillInterval.Seconds())))
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many exports, try again in a few minutes"})
+	// The Lax session cookie rides cross-site navigations, so only same-origin, typed-in, or header-less requests may spend export tokens.
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "start the export from moco itself"})
 		return
 	}
 	ctx := r.Context()
@@ -85,6 +85,11 @@ func (s *Server) handleExportAccount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to load progress"})
 		return
 	}
+	if !s.exportLimiter.allow(user.ID) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(exportRefillInterval.Seconds())))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many exports, try again in a few minutes"})
+		return
+	}
 
 	now := time.Now().UTC()
 	w.Header().Set("Content-Type", "application/zip")
@@ -93,8 +98,9 @@ func (s *Server) handleExportAccount(w http.ResponseWriter, r *http.Request) {
 
 	zw := zip.NewWriter(w)
 	fail := func(step string, err error) {
-		// Headers are already sent, so the missing central directory is what tells the client it failed.
 		log.Printf("export: user %s: %s: %v", user.ID, step, err)
+		// The status line may already be out, so reset the connection rather than end a truncated zip cleanly.
+		panic(http.ErrAbortHandler)
 	}
 	if err := writeZipJSON(zw, "account.json", now, map[string]any{
 		"email":       user.Email,
@@ -107,11 +113,27 @@ func (s *Server) handleExportAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	used := map[string]bool{}
+	var missing []store.Book
 	for _, book := range books {
-		dir := uniqueArchiveName(used, safeArchiveName(book.Title, book.ID))
+		dir := uniqueArchiveName(used, safeArchiveName(book.Title, book.ID)+" ("+shortBookID(book.ID)+")")
 		name := safeArchiveName(downloadFilename(book.OriginalFilename, book.Format), "original."+book.Format)
-		if err := s.copyBookIntoZip(r, zw, "books/"+dir+"/"+name, book, now); err != nil {
+		copied, err := s.copyBookIntoZip(r, zw, "books/"+dir+"/"+name, book, now)
+		if err != nil {
 			fail("book "+book.ID, err)
+			return
+		}
+		if !copied {
+			missing = append(missing, book)
+		}
+	}
+	if len(missing) > 0 {
+		var b strings.Builder
+		b.WriteString("These books are in your library, but their files could not be found in storage, so they are not in this archive:\n\n")
+		for _, book := range missing {
+			fmt.Fprintf(&b, "- %s (%s)\n", oneLine(book.Title), book.ID)
+		}
+		if err := writeZipFile(zw, "MISSING.txt", now, b.String()); err != nil {
+			fail("MISSING.txt", err)
 			return
 		}
 	}
@@ -145,19 +167,31 @@ func (s *Server) handleExportAccount(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) copyBookIntoZip(r *http.Request, zw *zip.Writer, name string, book store.Book, modified time.Time) error {
+// copyBookIntoZip reports false, with no error, when the stored file does not exist.
+func (s *Server) copyBookIntoZip(r *http.Request, zw *zip.Writer, name string, book store.Book, modified time.Time) (bool, error) {
 	rc, err := s.storage.Get(r.Context(), book.StoragePath)
 	if err != nil {
-		return err
+		if _, exists, statErr := s.storage.Stat(r.Context(), book.StoragePath); statErr == nil && !exists {
+			return false, nil
+		}
+		return false, err
 	}
 	defer rc.Close()
 	// Books are already compressed formats, so Store skips a pointless deflate pass.
 	dst, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store, Modified: modified})
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, err = io.Copy(dst, rc)
-	return err
+	return err == nil, err
+}
+
+func shortBookID(id string) string {
+	short := strings.TrimPrefix(id, "book_")
+	if len(short) > 6 {
+		short = short[:6]
+	}
+	return short
 }
 
 func writeZipFile(zw *zip.Writer, name string, modified time.Time, body string) error {
@@ -201,7 +235,24 @@ func safeArchiveName(name, fallback string) string {
 	if cleaned == "" {
 		return fallback
 	}
+	if isWindowsReservedName(cleaned) {
+		return "_" + cleaned
+	}
 	return cleaned
+}
+
+// isWindowsReservedName matches CON, PRN, AUX, NUL, COM1-9 and LPT1-9, with or without an extension.
+func isWindowsReservedName(name string) bool {
+	base, _, _ := strings.Cut(strings.ToUpper(name), ".")
+	base = strings.TrimRight(base, " ")
+	switch base {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	if len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) {
+		return base[3] >= '1' && base[3] <= '9'
+	}
+	return false
 }
 
 func truncateUTF8(s string, max int) string {

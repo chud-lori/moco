@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -110,6 +111,16 @@ func TestSafeArchiveNameBlocksTraversal(t *testing.T) {
 	}
 	if got := safeArchiveName(strings.Repeat("é", 100), "x"); len(got) > 120 || !strings.HasPrefix(got, "é") {
 		t.Fatalf("long title cut badly: %q", got)
+	}
+	for _, reserved := range []string{"CON", "con", "Nul.md", "com1", "LPT9.epub", "aux.tar.gz"} {
+		if got := safeArchiveName(reserved, "x"); got != "_"+reserved {
+			t.Fatalf("safeArchiveName(%q) = %q, want the reserved name prefixed", reserved, got)
+		}
+	}
+	for _, fine := range []string{"COM0", "COM10", "CONSOLE", "Lpt", "nul-and-void"} {
+		if got := safeArchiveName(fine, "x"); got != fine {
+			t.Fatalf("safeArchiveName(%q) = %q, want it unchanged", fine, got)
+		}
 	}
 }
 
@@ -296,8 +307,14 @@ func TestAccountArchiveStreamsBeforeTheBookIsRead(t *testing.T) {
 		t.Fatalf("read rest: %v", err)
 	}
 	files := readZip(t, append(got, rest...))
-	if data := files["books/Big/big.md"]; len(data) != 2*gatedChunk {
-		t.Fatalf("book entry has %d bytes, want %d", len(data), 2*gatedChunk)
+	var data []byte
+	for name, body := range files {
+		if strings.HasPrefix(name, "books/Big (") && strings.HasSuffix(name, ")/big.md") {
+			data = body
+		}
+	}
+	if len(data) != 2*gatedChunk {
+		t.Fatalf("book entry has %d bytes, want %d (entries %d)", len(data), 2*gatedChunk, len(files))
 	}
 }
 
@@ -310,4 +327,125 @@ func TestSettingsReaderAndDeleteDialogLinkTheExports(t *testing.T) {
 	assertReaderContains(t, client, baseURL+"/settings", `href="/api/v1/me/export"`)
 	assertReaderContains(t, client, baseURL+"/books/"+bookID+"/read", "/api/v1/books/"+bookID+"/highlights/export?format=md")
 	assertReaderContains(t, client, baseURL+"/static/app.js", `link: { href: "/api/v1/me/export", label: "Download your data first"`)
+}
+
+// failingStorage serves a book's first bytes and then breaks the stream.
+type failingStorage struct {
+	storage.Backend
+}
+
+func (f *failingStorage) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	if !strings.Contains(key, "/original") {
+		return f.Backend.Get(ctx, key)
+	}
+	return io.NopCloser(io.MultiReader(bytes.NewReader(bytes.Repeat([]byte("a"), 64<<10)), iotestErrReader{})), nil
+}
+
+type iotestErrReader struct{}
+
+func (iotestErrReader) Read([]byte) (int, error) { return 0, errors.New("storage stream broke") }
+
+func newExportTestServer(t *testing.T, wrap func(storage.Backend) storage.Backend) (*http.Client, string, *Server) {
+	t.Helper()
+	dataDir := t.TempDir()
+	srv := New(Config{
+		DataDir:    dataDir,
+		DBPath:     filepath.Join(dataDir, "moco.sqlite"),
+		CookieName: "moco_session",
+		Storage:    wrap(storage.NewLocal(dataDir)),
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return newJarClient(t), ts.URL, srv
+}
+
+func TestAccountArchiveFailureResetsTheDownload(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL, _ := newExportTestServer(t, func(b storage.Backend) storage.Backend { return &failingStorage{Backend: b} })
+	signupUser(t, client, baseURL, "archive-broken@example.com")
+	uploadMultipart(t, client, baseURL, map[string]string{"title": "Broken", "visibility": "private"}, "file", "broken.md", []byte("# B\n"))
+
+	resp, err := client.Get(baseURL + "/api/v1/me/export")
+	if err != nil {
+		return // a reset before the status line is also a failed download
+	}
+	defer resp.Body.Close()
+	if _, err := io.ReadAll(resp.Body); err == nil {
+		t.Fatalf("a broken archive downloaded cleanly with status %d", resp.StatusCode)
+	}
+}
+
+func TestAccountArchiveSkipsAndListsMissingBooks(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL, srv := newTestClientWithServer(t)
+	signupUser(t, client, baseURL, "archive-missing@example.com")
+	goneID := uploadMultipart(t, client, baseURL, map[string]string{"title": "Lost Book", "visibility": "private"}, "file", "lost.md", []byte("# Lost\n"))
+	uploadMultipart(t, client, baseURL, map[string]string{"title": "Kept Book", "visibility": "private"}, "file", "kept.md", []byte("# Kept\n"))
+	ctx := context.Background()
+	gone, err := srv.store.GetBookAny(ctx, goneID)
+	if err != nil {
+		t.Fatalf("load book: %v", err)
+	}
+	if err := srv.storage.Delete(ctx, gone.StoragePath); err != nil {
+		t.Fatalf("delete stored file: %v", err)
+	}
+
+	resp := doJSON(t, client, http.MethodGet, baseURL+"/api/v1/me/export", nil, http.StatusOK)
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read archive: %v", err)
+	}
+	files := readZip(t, body)
+	missing := string(files["MISSING.txt"])
+	if !strings.Contains(missing, "Lost Book") || !strings.Contains(missing, goneID) || strings.Contains(missing, "Kept Book") {
+		t.Fatalf("MISSING.txt = %q", missing)
+	}
+	kept := false
+	for name, data := range files {
+		if strings.HasPrefix(name, "books/Lost Book") {
+			t.Fatalf("missing book still has an entry %q", name)
+		}
+		if strings.HasPrefix(name, "books/Kept Book (") && string(data) == "# Kept\n" {
+			kept = true
+		}
+	}
+	if !kept || files["highlights.json"] == nil || files["progress.json"] == nil {
+		t.Fatalf("archive stopped at the missing book: %d entries", len(files))
+	}
+}
+
+func TestAccountArchiveRefusesCrossSiteRequests(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL := newTestClient(t)
+	signupUser(t, client, baseURL, "archive-csrf@example.com")
+	get := func(site string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/me/export", nil)
+		if site != "" {
+			req.Header.Set("Sec-Fetch-Site", site)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("export request: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for i := 0; i < exportBurst+2; i++ {
+		for _, site := range []string{"cross-site", "same-site"} {
+			if status := get(site); status != http.StatusForbidden {
+				t.Fatalf("Sec-Fetch-Site %s status = %d, want 403", site, status)
+			}
+		}
+	}
+	for _, site := range []string{"same-origin", "none", ""} {
+		if status := get(site); status != http.StatusOK {
+			t.Fatalf("Sec-Fetch-Site %q status = %d after refused cross-site attempts, want 200", site, status)
+		}
+	}
 }

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -142,5 +143,33 @@ func TestAccountDeleteRemovesResetLinks(t *testing.T) {
 	var n int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM password_resets WHERE user_id = ?`, userID).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("reset rows left after delete = %d (%v)", n, err)
+	}
+}
+
+func TestLoginRacingAResetGetsNoSession(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL, srv := newTestClientWithServer(t)
+	const email = "reset-race@example.com"
+	userID := signupUser(t, client, baseURL, email)
+	ctx := context.Background()
+	_, checkedHash, err := srv.store.GetUserByEmail(ctx, email)
+	if err != nil {
+		t.Fatalf("load hash: %v", err)
+	}
+	token, err := srv.store.CreatePasswordReset(ctx, userID, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("create reset: %v", err)
+	}
+	if _, err := srv.store.ResetPasswordWithToken(ctx, token, "$argon2id$after-reset", time.Now().UTC()); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	now := time.Now().UTC()
+	err = srv.store.CreateSessionIfPasswordHash(ctx, "sess_race", userID, "raced-token", checkedHash, now.Add(time.Hour), now)
+	if !errors.Is(err, store.ErrCredentialChanged) {
+		t.Fatalf("session insert with the pre-reset hash: err = %v, want ErrCredentialChanged", err)
+	}
+	if _, err := srv.store.GetSession(ctx, "raced-token"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("raced session exists: %v", err)
 	}
 }
