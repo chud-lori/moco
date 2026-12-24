@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 
@@ -66,8 +67,18 @@ func main() {
 	}
 
 	log.Printf("moco listening on %s", addr)
-	if err := http.ListenAndServe(addr, srv.Handler()); err != nil {
+	if err := newHTTPServer(addr, srv.Handler()).ListenAndServe(); err != nil {
 		log.Fatal(err)
+	}
+}
+
+// No Read/WriteTimeout: a body deadline would cut off large transfers on slow connections.
+func newHTTPServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 }
 

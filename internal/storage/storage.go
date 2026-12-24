@@ -26,6 +26,26 @@ func LocalPathOf(b Backend, key string) string {
 	return ""
 }
 
+// RangeGetter is the optional ranged-read capability of a Backend.
+type RangeGetter interface {
+	// GetRange returns bytes start..end (inclusive) of key. Caller must Close.
+	GetRange(ctx context.Context, key string, start, end int64) (io.ReadCloser, error)
+}
+
+// RangeGetterOf returns nil unless b, or the backend Prefixed wraps, supports ranged reads.
+func RangeGetterOf(b Backend) RangeGetter {
+	switch v := b.(type) {
+	case *Prefixed:
+		if RangeGetterOf(v.inner) != nil {
+			return v
+		}
+		return nil
+	case RangeGetter:
+		return v
+	}
+	return nil
+}
+
 // Backend is the small surface area we need from object storage.
 type Backend interface {
 	// Put writes body to key. Existing objects are overwritten.
