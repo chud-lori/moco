@@ -147,8 +147,8 @@ func TestUploadRejectsMalformedIdempotencyKey(t *testing.T) {
 	}
 }
 
-// gatedStorage holds every original-file Put until `want` of them have arrived.
-type gatedStorage struct {
+// gatedPutStorage holds every original-file Put until `want` of them have arrived.
+type gatedPutStorage struct {
 	storage.Backend
 	mu      sync.Mutex
 	arrived int
@@ -156,7 +156,7 @@ type gatedStorage struct {
 	release chan struct{}
 }
 
-func (g *gatedStorage) Put(ctx context.Context, key string, body io.Reader, contentType string, size int64) error {
+func (g *gatedPutStorage) Put(ctx context.Context, key string, body io.Reader, contentType string, size int64) error {
 	if strings.Contains(key, "/original.") {
 		g.mu.Lock()
 		g.arrived++
@@ -178,7 +178,7 @@ func TestConcurrentUploadsWithSameIdempotencyKeyCreateOneBook(t *testing.T) {
 
 	const racers = 4
 	dataDir := t.TempDir()
-	gate := &gatedStorage{Backend: storage.NewLocal(dataDir), want: racers, release: make(chan struct{})}
+	gate := &gatedPutStorage{Backend: storage.NewLocal(dataDir), want: racers, release: make(chan struct{})}
 	srv := New(Config{
 		DataDir:    dataDir,
 		DBPath:     filepath.Join(dataDir, "moco.sqlite"),
