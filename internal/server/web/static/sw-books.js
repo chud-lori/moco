@@ -72,28 +72,53 @@ async function trimBookCache(cache) {
   await Promise.all(planBookEviction(entries, BOOK_CACHE_MAX_BOOKS, BOOK_CACHE_MAX_BYTES).map((url) => cache.delete(url)));
 }
 
-async function storeBookResponse(url, res) {
+const bookFills = new Set();
+const bookFillFailures = new Set();
+const bookFillAborts = new Set();
+let bookCacheEpoch = 0;
+
+async function storeBookResponse(url, res, epoch) {
   if (!res.ok || res.status !== 200 || res.redirected || res.type !== 'basic') return;
   const blob = await res.blob();
   if (blob.size > BOOK_CACHE_MAX_BYTES) return;
   const headers = new Headers(res.headers);
   headers.set('Content-Length', String(blob.size));
+  if (epoch !== bookCacheEpoch) return;
   const cache = await caches.open(BOOK_CACHE);
   await cache.put(url, new Response(blob, { status: 200, statusText: res.statusText, headers }));
   await trimBookCache(cache);
 }
 
-const bookFills = new Set();
+// One store per URL at a time, and none again for this worker's lifetime once one failed (quota, network).
+function runBookStore(url, task) {
+  if (bookFills.has(url) || bookFillFailures.has(url)) return Promise.resolve();
+  bookFills.add(url);
+  const abort = new AbortController();
+  bookFillAborts.add(abort);
+  return task(abort.signal, bookCacheEpoch)
+    .catch(() => { if (!abort.signal.aborted) bookFillFailures.add(url); })
+    .finally(() => {
+      bookFills.delete(url);
+      bookFillAborts.delete(abort);
+    });
+}
 
 // pdf.js reads in ranges, so a ranged read starts one full download in the background.
 function fillBookCache(url, total) {
-  if (bookFills.has(url) || total <= 0 || total > BOOK_CACHE_MAX_BYTES) return Promise.resolve();
-  bookFills.add(url);
-  return caches.open(BOOK_CACHE)
-    .then((cache) => cache.match(url))
-    .then((cached) => cached ? null : fetch(url, { credentials: 'same-origin' }).then((res) => storeBookResponse(url, res)))
-    .catch(() => {})
-    .finally(() => bookFills.delete(url));
+  if (total <= 0 || total > BOOK_CACHE_MAX_BYTES) return Promise.resolve();
+  return runBookStore(url, async (signal, epoch) => {
+    const cached = await (await caches.open(BOOK_CACHE)).match(url);
+    if (cached) return;
+    await storeBookResponse(url, await fetch(url, { credentials: 'same-origin', signal }), epoch);
+  });
+}
+
+// Called on logout and account delete: stops every download so none writes after the cache is gone.
+async function clearBookCache() {
+  bookCacheEpoch += 1;
+  bookFillAborts.forEach((abort) => abort.abort());
+  bookFillFailures.clear();
+  await caches.delete(BOOK_CACHE);
 }
 
 function bookCacheKey(href) {
@@ -122,8 +147,9 @@ async function fetchBook(event) {
     const res = await fetch(req);
     if (res.status === 206) {
       event.waitUntil(fillBookCache(url, totalFromContentRange(res.headers.get('Content-Range'))));
-    } else if (res.status === 200) {
-      event.waitUntil(storeBookResponse(url, res.clone()).catch(() => {}));
+    } else if (res.status === 200 && !bookFills.has(url) && !bookFillFailures.has(url)) {
+      const copy = res.clone();
+      event.waitUntil(runBookStore(url, (signal, epoch) => storeBookResponse(url, copy, epoch)));
     }
     return res;
   } catch (err) {

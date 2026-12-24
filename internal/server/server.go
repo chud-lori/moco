@@ -1489,6 +1489,7 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 		Locator         string  `json:"locator"`
 		ProgressPercent float64 `json:"progressPercent"`
 		ClientUpdatedAt *int64  `json:"clientUpdatedAt"`
+		SentAt          *int64  `json:"sentAt"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -1509,7 +1510,7 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 		Locator:         req.Locator,
 		ProgressPercent: pct,
 		UpdatedAt:       now,
-		ClientUpdatedAt: clampClientTime(req.ClientUpdatedAt, now),
+		ClientUpdatedAt: serverClientTime(req.ClientUpdatedAt, req.SentAt, now),
 	}
 	stored, applied, err := s.store.UpsertProgress(r.Context(), progress)
 	if err != nil {
@@ -2730,6 +2731,10 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== BOOK_CACHE).map((k) => caches.delete(k))))
   );
   self.clients.claim();
+});
+self.addEventListener('message', (event) => {
+  if (event.data?.type !== 'clear-offline-books') return;
+  event.waitUntil(clearBookCache().catch(() => {}).finally(() => event.ports[0]?.postMessage('cleared')));
 });
 self.addEventListener('fetch', (event) => {
   const req = event.request;

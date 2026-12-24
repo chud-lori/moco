@@ -24,34 +24,54 @@ function writeProgressQueue(queue) {
   try { localStorage.setItem(PROGRESS_QUEUE_KEY, JSON.stringify(queue)); } catch (_) {}
 }
 
+// Only these answers mean the save itself is bad; anything else is retried later.
+const PROGRESS_DROP_STATUSES = [400, 404, 413];
+
 function createProgressSync({ bookID, userID, progressStatus, jumpTo }) {
   const keyPrefix = `${userID}:`;
   const ownKey = keyPrefix + bookID;
   // Set when the server was unreachable at open: saves keep the age of the opening position instead of now.
   let baseTime = null;
+  // Newest stored time this tab has seen, on the server clock.
   let knownTime = 0;
   let lastPosition = null;
-  let heldPosition = null;
   let offer = null;
   let offerNode = null;
+  let offerFrom = null;
+  let offerShownAt = 0;
+  let lastInputAt = 0;
+  let lastStamp = 0;
+  let ownStoredTime = null;
   let flushing = false;
   let flushAgain = false;
 
-  function setLabel(percent, pending) {
+  ["pointerdown", "keydown", "wheel", "touchstart"].forEach((type) => {
+    document.addEventListener(type, () => { lastInputAt = Date.now(); }, { capture: true, passive: true });
+  });
+
+  function setLabel(percent, state) {
     if (!progressStatus) return;
-    progressStatus.textContent = `${Math.round(percent)}% read` + (pending ? " · not saved yet" : "");
+    const suffix = state === "signin" ? " · sign in to save" : state === "pending" ? " · not saved yet" : "";
+    progressStatus.textContent = `${Math.round(percent)}% read${suffix}`;
+  }
+
+  function queue(entry) {
+    writeProgressQueue(queueProgressEntry(readProgressQueue(), ownKey, entry));
   }
 
   function closeOffer() {
     offer = null;
+    offerFrom = null;
     offerNode?.remove();
     offerNode = null;
   }
 
-  function showOffer(stored) {
+  function showOffer(stored, local) {
     if (offer && offer.clientUpdatedAt >= stored.clientUpdatedAt) return;
     closeOffer();
     offer = stored;
+    offerFrom = local;
+    offerShownAt = Date.now();
     const stack = ensureToastStack();
     const node = document.createElement("div");
     node.className = "toast is-update";
@@ -66,9 +86,11 @@ function createProgressSync({ bookID, userID, progressStatus, jumpTo }) {
     continueBtn.addEventListener("click", () => {
       const target = offer;
       closeOffer();
-      heldPosition = null;
       baseTime = null;
-      setLabel(target.progressPercent, false);
+      const queued = readProgressQueue();
+      delete queued[ownKey];
+      writeProgressQueue(queued);
+      setLabel(target.progressPercent, null);
       jumpTo(target.locator);
     });
     node.appendChild(continueBtn);
@@ -77,10 +99,9 @@ function createProgressSync({ bookID, userID, progressStatus, jumpTo }) {
     stayBtn.className = "toast-action";
     stayBtn.textContent = "Stay here";
     stayBtn.addEventListener("click", () => {
+      const position = lastPosition || offerFrom;
       closeOffer();
       baseTime = null;
-      const position = heldPosition || lastPosition;
-      heldPosition = null;
       if (position) save(position.locator, position.progressPercent);
     });
     node.appendChild(stayBtn);
@@ -94,33 +115,45 @@ function createProgressSync({ bookID, userID, progressStatus, jumpTo }) {
     knownTime = Math.max(knownTime, stored.clientUpdatedAt || 0);
     if (payload.applied || stored.locator === sent.locator) {
       baseTime = null;
-      setLabel(stored.progressPercent, false);
+      if (payload.applied) ownStoredTime = stored.clientUpdatedAt;
+      setLabel(stored.progressPercent, null);
       return;
     }
-    showOffer(stored);
+    if (stored.clientUpdatedAt === ownStoredTime) {
+      // Beaten only by this tab's previous save, so resend with a fresh time.
+      lastStamp = Math.max(Date.now(), lastStamp + 1);
+      queue({ ...sent, clientUpdatedAt: lastStamp });
+      flushAgain = true;
+      return;
+    }
+    // Kept until the reader picks a position, so nothing read is lost if the tab closes first.
+    queue(sent);
+    setLabel(sent.progressPercent, "pending");
+    showOffer(stored, sent);
   }
 
   async function flush() {
     if (flushing) { flushAgain = true; return; }
     flushing = true;
     try {
-      const queue = readProgressQueue();
-      for (const [key, entry] of Object.entries(queue)) {
+      for (const [key, entry] of Object.entries(readProgressQueue())) {
         if (!key.startsWith(keyPrefix)) continue;
+        if (key === ownKey && offer) continue;
         let response;
         try {
           response = await fetch(`/api/v1/books/${encodeURIComponent(entry.bookID)}/progress`, {
             method: "PUT",
             credentials: "same-origin",
             headers: { Accept: "application/json", "Content-Type": "application/json", ...csrfHeaders("PUT", {}) },
-            body: JSON.stringify(entry),
+            body: JSON.stringify({ ...entry, sentAt: Date.now() }),
           });
         } catch (_) {
-          if (key === ownKey) setLabel(entry.progressPercent, true);
+          if (key === ownKey) setLabel(entry.progressPercent, "pending");
           continue;
         }
-        if (response.status >= 500) {
-          if (key === ownKey) setLabel(entry.progressPercent, true);
+        const drop = response.ok || PROGRESS_DROP_STATUSES.includes(response.status);
+        if (!drop) {
+          if (key === ownKey) setLabel(entry.progressPercent, response.status === 401 ? "signin" : "pending");
           continue;
         }
         const latest = readProgressQueue();
@@ -137,11 +170,22 @@ function createProgressSync({ bookID, userID, progressStatus, jumpTo }) {
   }
 
   async function save(locator, progressPercent) {
-    lastPosition = { locator, progressPercent };
-    if (offer) { heldPosition = lastPosition; return; }
-    const clientUpdatedAt = baseTime ?? Date.now();
-    knownTime = Math.max(knownTime, clientUpdatedAt);
-    writeProgressQueue(queueProgressEntry(readProgressQueue(), ownKey, { bookID, locator, progressPercent, clientUpdatedAt }));
+    if (offer) {
+      // A move the reader made after the offer appeared means they chose to stay.
+      const turned = locator !== offerFrom?.locator && lastInputAt > offerShownAt;
+      if (!turned) {
+        lastPosition = { bookID, locator, progressPercent, clientUpdatedAt: offerFrom?.clientUpdatedAt ?? 0 };
+        queue(lastPosition);
+        setLabel(progressPercent, "pending");
+        return;
+      }
+      closeOffer();
+      baseTime = null;
+    }
+    // Strictly increasing, so two saves in one millisecond do not tie and reject the second.
+    if (baseTime === null) lastStamp = Math.max(Date.now(), lastStamp + 1);
+    lastPosition = { bookID, locator, progressPercent, clientUpdatedAt: baseTime ?? lastStamp };
+    queue(lastPosition);
     await flush();
   }
 
@@ -154,10 +198,10 @@ function createProgressSync({ bookID, userID, progressStatus, jumpTo }) {
       baseTime = pending ? pending.clientUpdatedAt : 0;
       return { progress: pending };
     }
+    knownTime = stored?.clientUpdatedAt || 0;
     const opening = pickOpeningProgress(stored, pending);
-    knownTime = Math.max(stored?.clientUpdatedAt || 0, pending?.clientUpdatedAt || 0);
-    if (opening.offer) showOffer(opening.offer);
-    if (pending) flush();
+    if (opening.offer) showOffer(opening.offer, pending);
+    else if (pending) flush();
     return { progress: opening.progress };
   }
 
@@ -165,7 +209,7 @@ function createProgressSync({ bookID, userID, progressStatus, jumpTo }) {
     await flush();
     try {
       const stored = (await requestJSON(`/api/v1/books/${bookID}/progress`)).progress;
-      if (stored && stored.clientUpdatedAt > knownTime && stored.locator !== lastPosition?.locator) showOffer(stored);
+      if (stored && stored.clientUpdatedAt > knownTime && stored.locator !== lastPosition?.locator) showOffer(stored, lastPosition);
     } catch (_) {}
   }
 
@@ -602,7 +646,9 @@ if (readerRoot) {
   }
 
   // ----- Reading settings (font size + theme + family + line height) -----
-  const SETTINGS_KEY = "moco-reader-settings";
+  const readerUserID = readerRoot.getAttribute("data-user-id") || "";
+  const LEGACY_SETTINGS_KEY = "moco-reader-settings";
+  const SETTINGS_KEY = isGuest ? LEGACY_SETTINGS_KEY : `${LEGACY_SETTINGS_KEY}:${readerUserID}`;
   const FONT_FAMILIES = {
     serif:    '"Cormorant Garamond", Georgia, serif',
     sans:     '"Manrope", system-ui, -apple-system, "Segoe UI", sans-serif',
@@ -617,7 +663,7 @@ if (readerRoot) {
     // EPUB page layout: "auto" = two-up on wide screens, "single" = one page always.
     spread: "auto",
   };
-  const settings = { ...defaultSettings, ...safeJSON(localStorage.getItem(SETTINGS_KEY)) };
+  const settings = { ...defaultSettings, ...safeJSON(localStorage.getItem(SETTINGS_KEY) ?? localStorage.getItem(LEGACY_SETTINGS_KEY)) };
 
   function safeJSON(raw) { try { return raw ? JSON.parse(raw) : {}; } catch (_) { return {}; } }
 
@@ -678,15 +724,26 @@ if (readerRoot) {
     applyEpubSpread();
     applyPdfSpread();
   }
-  const SETTINGS_UPDATED_KEY = "moco-reader-settings-updated-at";
+  const SETTINGS_UPDATED_KEY = `${SETTINGS_KEY}-updated-at`;
   let settingsPushTimer = null;
+  function adoptAccountSettings(data) {
+    for (const key of Object.keys(defaultSettings)) {
+      if (key in data.settings) settings[key] = data.settings[key];
+    }
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    localStorage.setItem(SETTINGS_UPDATED_KEY, String(data.updatedAt));
+    applySettings();
+  }
   function pushSettings(updatedAt) {
     if (isGuest) return;
     clearTimeout(settingsPushTimer);
     settingsPushTimer = setTimeout(() => {
       requestJSON("/api/v1/me/reader-settings", {
         method: "PUT",
-        body: JSON.stringify({ settings, updatedAt }),
+        body: JSON.stringify({ settings, updatedAt, sentAt: Date.now() }),
+      }).then((data) => {
+        const unchanged = Number(localStorage.getItem(SETTINGS_UPDATED_KEY)) === updatedAt;
+        if (data.settings && unchanged) adoptAccountSettings(data);
       }).catch(() => {});
     }, 800);
   }
@@ -703,12 +760,7 @@ if (readerRoot) {
     requestJSON("/api/v1/me/reader-settings").then((data) => {
       const localUpdatedAt = Number(localStorage.getItem(SETTINGS_UPDATED_KEY)) || 0;
       if (data.settings && data.updatedAt > localUpdatedAt) {
-        for (const key of Object.keys(defaultSettings)) {
-          if (key in data.settings) settings[key] = data.settings[key];
-        }
-        localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-        localStorage.setItem(SETTINGS_UPDATED_KEY, String(data.updatedAt));
-        applySettings();
+        adoptAccountSettings(data);
       } else if (localStorage.getItem(SETTINGS_KEY) && (!data.settings || localUpdatedAt > data.updatedAt)) {
         pushSettings(localUpdatedAt || Date.now());
       }

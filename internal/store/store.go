@@ -135,8 +135,7 @@ type Highlight struct {
 }
 
 func Open(ctx context.Context, path string) (*Store, error) {
-	// The PRAGMA list below reaches one pooled connection; the DSN sets busy_timeout on every one.
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", withBusyTimeout(path))
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +157,15 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	}
 
 	return s, nil
+}
+
+// withBusyTimeout adds busy_timeout to the DSN, since the PRAGMA list in Open reaches only one pooled connection.
+func withBusyTimeout(path string) string {
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	return path + sep + "_pragma=busy_timeout(5000)"
 }
 
 func (s *Store) Close() error {
@@ -732,7 +740,9 @@ func (s *Store) UpdateBookCoverPath(ctx context.Context, userID, id, coverPath s
 // UpsertProgress keeps whichever position has the later ClientUpdatedAt and
 // returns the stored row, with applied reporting whether this write won.
 func (s *Store) UpsertProgress(ctx context.Context, progress ReadingProgress) (ReadingProgress, bool, error) {
-	res, err := s.db.ExecContext(ctx, `
+	var stored ReadingProgress
+	var updatedAt string
+	err := s.db.QueryRowContext(ctx, `
 		INSERT INTO reading_progress (id, user_id, book_id, locator, progress_percent, updated_at, client_updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(user_id, book_id) DO UPDATE SET
@@ -740,7 +750,8 @@ func (s *Store) UpsertProgress(ctx context.Context, progress ReadingProgress) (R
 			progress_percent = excluded.progress_percent,
 			updated_at = excluded.updated_at,
 			client_updated_at = excluded.client_updated_at
-		WHERE excluded.client_updated_at > reading_progress.client_updated_at`,
+		WHERE excluded.client_updated_at > reading_progress.client_updated_at
+		RETURNING user_id, book_id, locator, progress_percent, updated_at, client_updated_at`,
 		"prog_"+progress.UserID+"_"+progress.BookID,
 		progress.UserID,
 		progress.BookID,
@@ -748,11 +759,15 @@ func (s *Store) UpsertProgress(ctx context.Context, progress ReadingProgress) (R
 		progress.ProgressPercent,
 		progress.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		progress.ClientUpdatedAt,
-	)
+	).Scan(&stored.UserID, &stored.BookID, &stored.Locator, &stored.ProgressPercent, &updatedAt, &stored.ClientUpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		stored, err = s.GetProgress(ctx, progress.UserID, progress.BookID)
+		return stored, false, err
+	}
 	if err != nil {
 		return ReadingProgress{}, false, err
 	}
-	rows, _ := res.RowsAffected()
+	stored.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedAt)
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE books
 		SET last_opened_at = ?, updated_at = ?
@@ -762,11 +777,7 @@ func (s *Store) UpsertProgress(ctx context.Context, progress ReadingProgress) (R
 		progress.BookID,
 		progress.UserID,
 	)
-	if err != nil {
-		return ReadingProgress{}, false, err
-	}
-	stored, err := s.GetProgress(ctx, progress.UserID, progress.BookID)
-	return stored, rows > 0, err
+	return stored, true, err
 }
 
 func (s *Store) GetProgress(ctx context.Context, userID, bookID string) (ReadingProgress, error) {
@@ -1051,9 +1062,24 @@ func (s *Store) MarkUserDeletePendingIfPasswordHash(ctx context.Context, userID,
 
 // DeletePendingUser removes an account already marked by MarkUserDeletePendingIfPasswordHash.
 func (s *Store) DeletePendingUser(ctx context.Context, userID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Deleted explicitly because foreign_keys, and so CASCADE, reaches only one pooled connection.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM reader_settings
+		WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = ? AND delete_pending = 1)`,
+		userID, userID,
+	); err != nil {
+		return err
+	}
 	// CASCADE handles sessions/books/highlights/bookmarks/book_tags.
-	_, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND delete_pending = 1`, userID)
-	return err
+	if _, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND delete_pending = 1`, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ListDeletePendingUserIDs returns accounts whose deletion has not finished.

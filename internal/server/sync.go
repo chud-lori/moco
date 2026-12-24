@@ -12,13 +12,21 @@ import (
 
 const maxReaderSettingsBytes = 4 << 10
 
-// clampClientTime defaults a missing client time to now and caps one from a
-// clock running ahead, so a skewed device cannot outrank every later save.
-func clampClientTime(clientMillis *int64, now time.Time) int64 {
-	if clientMillis == nil || *clientMillis > now.UnixMilli() {
+const clockSkewTolerance = 5_000
+
+// serverClientTime shifts a client time onto the server clock by the client's send-time offset, capped at now.
+func serverClientTime(clientMillis, sentAt *int64, now time.Time) int64 {
+	if clientMillis == nil {
 		return now.UnixMilli()
 	}
-	return max(*clientMillis, 0)
+	t := *clientMillis
+	// Offsets under clockSkewTolerance are request latency, not skew, and would reorder close saves.
+	if sentAt != nil {
+		if offset := now.UnixMilli() - *sentAt; offset > clockSkewTolerance || offset < -clockSkewTolerance {
+			t += offset
+		}
+	}
+	return min(max(t, 0), now.UnixMilli())
 }
 
 func (s *Server) handleGetReaderSettings(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +57,7 @@ func (s *Server) handlePutReaderSettings(w http.ResponseWriter, r *http.Request)
 	var req struct {
 		Settings  json.RawMessage `json:"settings"`
 		UpdatedAt *int64          `json:"updatedAt"`
+		SentAt    *int64          `json:"sentAt"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -64,7 +73,7 @@ func (s *Server) handlePutReaderSettings(w http.ResponseWriter, r *http.Request)
 	}
 	stored, err := s.store.PutReaderSettings(r.Context(), user.ID, store.ReaderSettings{
 		Settings:        compact.Bytes(),
-		ClientUpdatedAt: clampClientTime(req.UpdatedAt, time.Now().UTC()),
+		ClientUpdatedAt: serverClientTime(req.UpdatedAt, req.SentAt, time.Now().UTC()),
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to save reader settings"})

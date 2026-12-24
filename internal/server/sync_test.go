@@ -79,6 +79,8 @@ func TestPutProgressCapsClientTimeFromTheFuture(t *testing.T) {
 	if skewed.Progress.ClientUpdatedAt > time.Now().UnixMilli() {
 		t.Fatalf("future client time stored as %d", skewed.Progress.ClientUpdatedAt)
 	}
+	// The capped save is stamped with server now, so the next one needs a later millisecond to be newer.
+	time.Sleep(2 * time.Millisecond)
 	legacy := putProgress(t, client, progressURL, map[string]any{"locator": "ch-2", "progressPercent": 9})
 	if !legacy.Applied || legacy.Progress.Locator != "ch-2" {
 		t.Fatalf("save without clientUpdatedAt = %+v, want applied as now", legacy)
@@ -145,4 +147,41 @@ func TestServiceWorkerCachesBookFilesSeparately(t *testing.T) {
 		t.Fatal("app.js does not clear the book cache on logout")
 	}
 	assertReaderContains(t, client, baseURL+"/books/"+bookID+"/read", `data-user-id="usr_`)
+}
+
+func TestPutProgressCorrectsClockSkewWithSentAt(t *testing.T) {
+	t.Parallel()
+	client, baseURL, bookID := signedInReaderWithBook(t, "clocks@example.com")
+	progressURL := baseURL + "/api/v1/books/" + bookID + "/progress"
+	now := time.Now()
+
+	phone := putProgress(t, client, progressURL, map[string]any{
+		"locator": "ch-12", "progressPercent": 64,
+		"clientUpdatedAt": now.Add(-time.Minute).UnixMilli(), "sentAt": now.UnixMilli(),
+	})
+	if !phone.Applied {
+		t.Fatal("phone save was not applied")
+	}
+
+	// The laptop runs 10 minutes slow and turns a page now: it is the newest position.
+	slowNow := now.Add(-10 * time.Minute).UnixMilli()
+	slow := putProgress(t, client, progressURL, map[string]any{
+		"locator": "ch-13", "progressPercent": 66, "clientUpdatedAt": slowNow, "sentAt": slowNow,
+	})
+	if !slow.Applied || slow.Progress.Locator != "ch-13" {
+		t.Fatalf("slow device page turn = %+v, want applied", slow)
+	}
+	if skew := time.Now().UnixMilli() - slow.Progress.ClientUpdatedAt; skew < 0 || skew > 5_000 {
+		t.Fatalf("slow device stored time is %d ms from server now", skew)
+	}
+
+	// A tablet runs 1 hour fast and retries a save it queued 30 minutes ago.
+	fastNow := time.Now().Add(time.Hour)
+	fast := putProgress(t, client, progressURL, map[string]any{
+		"locator": "ch-2", "progressPercent": 10,
+		"clientUpdatedAt": fastNow.Add(-30 * time.Minute).UnixMilli(), "sentAt": fastNow.UnixMilli(),
+	})
+	if fast.Applied || fast.Progress.Locator != "ch-13" {
+		t.Fatalf("fast device stale save = %+v, want the stored ch-13 kept", fast)
+	}
 }

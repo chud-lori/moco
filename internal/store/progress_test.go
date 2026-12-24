@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -207,5 +208,83 @@ func TestPutReaderSettingsKeepsTheLaterCopy(t *testing.T) {
 	}
 	if string(stored.Settings) != `{"theme":"night"}` || stored.ClientUpdatedAt != 2_000 {
 		t.Fatalf("stored = %s @%d, want the later night theme", stored.Settings, stored.ClientUpdatedAt)
+	}
+}
+
+func TestOpenKeepsAnExistingDSNQuery(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "moco.db")
+	if got := withBusyTimeout(path + "?mode=rwc"); got != path+"?mode=rwc&_pragma=busy_timeout(5000)" {
+		t.Fatalf("withBusyTimeout = %q", got)
+	}
+	s, err := Open(context.Background(), path+"?mode=rwc")
+	if err != nil {
+		t.Fatalf("open with a query: %v", err)
+	}
+	defer s.Close()
+	var timeout int
+	if err := s.db.QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil || timeout != 5000 {
+		t.Fatalf("busy_timeout = %d, err %v", timeout, err)
+	}
+}
+
+func TestUpsertProgressTouchesTheBookOnlyWhenApplied(t *testing.T) {
+	t.Parallel()
+	s := newTestStore(t)
+	seedUserAndBook(t, s, "usr_a", "book_a")
+	ctx := context.Background()
+	lastOpened := func() string {
+		var v sql.NullString
+		if err := s.db.QueryRow(`SELECT last_opened_at FROM books WHERE id = 'book_a'`).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v.String
+	}
+
+	newer := progressAt("page:9", 9, 2_000)
+	newer.UpdatedAt = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if _, applied, err := s.UpsertProgress(ctx, newer); err != nil || !applied {
+		t.Fatalf("newer write: applied=%v err=%v", applied, err)
+	}
+	want := lastOpened()
+	older := progressAt("page:2", 2, 1_000)
+	older.UpdatedAt = time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	stored, applied, err := s.UpsertProgress(ctx, older)
+	if err != nil || applied || stored.Locator != "page:9" {
+		t.Fatalf("older write: applied=%v stored=%q err=%v", applied, stored.Locator, err)
+	}
+	if got := lastOpened(); got != want || !strings.HasPrefix(want, "2026-12-01") {
+		t.Fatalf("last_opened_at = %q after a rejected write, want %q", got, want)
+	}
+}
+
+func TestDeletePendingUserRemovesReaderSettingsWithoutCascade(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "moco.db")
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	seedUserAndBook(t, s, "usr_a", "book_a")
+	if _, err := s.PutReaderSettings(ctx, "usr_a", ReaderSettings{Settings: []byte(`{"theme":"night"}`), ClientUpdatedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkUserDeletePendingIfPasswordHash(ctx, "usr_a", "hash"); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	noCascade := &Store{db: raw}
+	if err := noCascade.DeletePendingUser(ctx, "usr_a"); err != nil {
+		t.Fatalf("delete pending user: %v", err)
+	}
+	if _, err := s.GetReaderSettings(ctx, "usr_a"); err != ErrNotFound {
+		t.Fatalf("reader settings after account delete: err = %v, want ErrNotFound", err)
 	}
 }

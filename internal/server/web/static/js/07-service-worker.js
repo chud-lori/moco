@@ -41,8 +41,26 @@ if ("serviceWorker" in navigator && location.protocol !== "http:") {
   });
 }
 
-// Removes offline book copies and unsent positions so a shared device keeps none of them.
+// Removes offline book copies, unsent positions and reader settings so a shared device keeps none of them.
 async function clearOfflineReading() {
-  localStorage.removeItem("moco-progress-queue");
+  Object.keys(localStorage)
+    .filter((key) => key === "moco-progress-queue" || key.startsWith("moco-reader-settings"))
+    .forEach((key) => localStorage.removeItem(key));
+  const controller = navigator.serviceWorker?.controller;
+  if (controller) {
+    // The worker stops its downloads first, so none can re-create the cache after it is deleted.
+    await new Promise((resolve) => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = resolve;
+      controller.postMessage({ type: "clear-offline-books" }, [channel.port2]);
+      setTimeout(resolve, 1500);
+    });
+  }
   if ("caches" in window) await caches.delete("moco-books").catch(() => {});
+}
+
+async function switchOfflineReadingUser(userID) {
+  const previous = localStorage.getItem("moco-current-user");
+  if (previous && previous !== userID) await clearOfflineReading();
+  if (userID) localStorage.setItem("moco-current-user", userID);
 }
