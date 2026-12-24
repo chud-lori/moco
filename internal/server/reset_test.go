@@ -124,3 +124,23 @@ func TestPasswordResetTokenIsStoredHashed(t *testing.T) {
 		t.Fatalf("reset token stored in the clear: %q", stored)
 	}
 }
+
+func TestAccountDeleteRemovesResetLinks(t *testing.T) {
+	t.Parallel()
+
+	client, baseURL, srv := newTestClientWithServer(t)
+	userID := signupUser(t, client, baseURL, "reset-deleted@example.com")
+	if _, err := srv.store.CreatePasswordReset(context.Background(), userID, time.Now().UTC()); err != nil {
+		t.Fatalf("create reset: %v", err)
+	}
+	doJSON(t, client, http.MethodDelete, baseURL+"/api/v1/auth/me", map[string]string{"password": "verysecurepass"}, http.StatusOK).Body.Close()
+	db, err := sql.Open("sqlite", filepath.Join(srv.cfg.DataDir, "moco.sqlite"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM password_resets WHERE user_id = ?`, userID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("reset rows left after delete = %d (%v)", n, err)
+	}
+}

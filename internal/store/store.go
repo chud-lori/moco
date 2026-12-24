@@ -1038,6 +1038,10 @@ func (s *Store) MarkUserDeletePendingIfPasswordHash(ctx context.Context, userID,
 
 // DeletePendingUser removes an account already marked by MarkUserDeletePendingIfPasswordHash.
 func (s *Store) DeletePendingUser(ctx context.Context, userID string) error {
+	// foreign_keys is set on one pooled connection only, so reset links are not left to CASCADE.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM password_resets WHERE user_id = ? AND user_id IN (SELECT id FROM users WHERE delete_pending = 1)`, userID); err != nil {
+		return err
+	}
 	// CASCADE handles sessions/books/highlights/bookmarks/book_tags.
 	_, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND delete_pending = 1`, userID)
 	return err
