@@ -184,7 +184,8 @@ Existing schema highlights:
 - `users(id, email, password_hash, display_name, ...)`
 - `sessions(token, user_id, expires_at)`
 - `books(id, user_id, title, author, format, visibility, storage_path, derived_epub_path, cover_path, reading_minutes, ...)` — `storage_path` stores a logical key
-- `reading_progress(user_id, book_id, locator, progress_percent)`
+- `reading_progress(user_id, book_id, locator, progress_percent, client_updated_at)`: a PUT only replaces the row when its `clientUpdatedAt` is later
+- `reader_settings(user_id, settings, client_updated_at)`
 - `highlights(id, user_id, book_id, locator, selected_text, color, note)`
 - `bookmarks`, `book_tags`, `book_shares`, `wishlist`
 
@@ -252,6 +253,7 @@ GET    /api/v1/books/{id}/converted.epub
 DELETE /api/v1/books/{id}
 PUT    /api/v1/books/{id}/visibility
 GET    /api/v1/books/{id}/progress      | PUT
+GET    /api/v1/me/reader-settings       | PUT
 GET    /api/v1/books/{id}/highlights    | POST
 GET    /api/v1/books/{id}/bookmarks     | POST
 DELETE /api/v1/books/{id}/bookmarks/{bookmarkID}

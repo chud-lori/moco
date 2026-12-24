@@ -133,6 +133,7 @@ if (deleteAccountForm) {
     setButtonLoading(submit, true, "Deleting…");
     try {
       await requestJSON("/api/v1/auth/me", { method: "DELETE", body: JSON.stringify(payload) });
+      await clearOfflineReading();
       window.location.href = "/";
     } catch (err) {
       setMessage(message, err.message || "Could not delete account.", "error");

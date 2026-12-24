@@ -1,16 +1,225 @@
 // ---------- Reader ----------
-function saveReaderProgressFactory(bookID, progressStatus) {
-  return async (locator, progressPercent) => {
-    try {
-      await requestJSON(`/api/v1/books/${bookID}/progress`, {
-        method: "PUT",
-        body: JSON.stringify({ locator, progressPercent }),
-      });
-      if (progressStatus) progressStatus.textContent = `${Math.round(progressPercent)}% read`;
-    } catch (_) {
-      // progress saves are silent — flaky-tick toasts would be obnoxious
+const PROGRESS_QUEUE_KEY = "moco-progress-queue";
+
+// Keeps only the newest entry per user and book, so the queue cannot grow past one per book.
+function queueProgressEntry(queue, key, entry) {
+  const current = queue[key];
+  if (current && current.clientUpdatedAt > entry.clientUpdatedAt) return queue;
+  return { ...queue, [key]: entry };
+}
+
+// Opens at a local unsaved position when there is one, offering the stored one if it is newer.
+function pickOpeningProgress(stored, pending) {
+  if (!pending) return { progress: stored || null, offer: null };
+  if (!stored || pending.clientUpdatedAt > stored.clientUpdatedAt) return { progress: pending, offer: null };
+  if (pending.locator === stored.locator) return { progress: stored, offer: null };
+  return { progress: pending, offer: stored };
+}
+
+function readProgressQueue() {
+  try { return JSON.parse(localStorage.getItem(PROGRESS_QUEUE_KEY) || "{}") || {}; } catch (_) { return {}; }
+}
+
+function writeProgressQueue(queue) {
+  try { localStorage.setItem(PROGRESS_QUEUE_KEY, JSON.stringify(queue)); } catch (_) {}
+}
+
+// Only these answers mean the save itself is bad; anything else is retried later.
+const PROGRESS_DROP_STATUSES = [400, 404, 413];
+
+function createProgressSync({ bookID, userID, progressStatus, jumpTo }) {
+  const keyPrefix = `${userID}:`;
+  const ownKey = keyPrefix + bookID;
+  // Set when the server was unreachable at open: saves keep the age of the opening position instead of now.
+  let baseTime = null;
+  // Newest stored time this tab has seen, on the server clock.
+  let knownTime = 0;
+  let lastPosition = null;
+  let offer = null;
+  let offerNode = null;
+  let offerFrom = null;
+  let offerShownAt = 0;
+  let lastInputAt = 0;
+  let lastStamp = 0;
+  let ownStoredTime = null;
+  let flushing = false;
+  let flushAgain = false;
+
+  ["pointerdown", "keydown", "wheel", "touchstart"].forEach((type) => {
+    document.addEventListener(type, () => { lastInputAt = Date.now(); }, { capture: true, passive: true });
+  });
+
+  function setLabel(percent, state) {
+    if (!progressStatus) return;
+    const suffix = state === "signin" ? " · sign in to save" : state === "pending" ? " · not saved yet" : "";
+    progressStatus.textContent = `${Math.round(percent)}% read${suffix}`;
+  }
+
+  function queue(entry) {
+    writeProgressQueue(queueProgressEntry(readProgressQueue(), ownKey, entry));
+  }
+
+  function closeOffer() {
+    offer = null;
+    offerFrom = null;
+    offerNode?.remove();
+    offerNode = null;
+  }
+
+  function showOffer(stored, local) {
+    if (offer && offer.clientUpdatedAt >= stored.clientUpdatedAt) return;
+    closeOffer();
+    offer = stored;
+    offerFrom = local;
+    offerShownAt = Date.now();
+    const stack = ensureToastStack();
+    const node = document.createElement("div");
+    node.className = "toast is-update";
+    node.setAttribute("role", "status");
+    const text = document.createElement("span");
+    text.textContent = `Continue from ${Math.round(stored.progressPercent)}%?`;
+    node.appendChild(text);
+    const continueBtn = document.createElement("button");
+    continueBtn.type = "button";
+    continueBtn.className = "toast-action is-primary";
+    continueBtn.textContent = "Continue";
+    continueBtn.addEventListener("click", () => {
+      const target = offer;
+      closeOffer();
+      baseTime = null;
+      const queued = readProgressQueue();
+      delete queued[ownKey];
+      writeProgressQueue(queued);
+      setLabel(target.progressPercent, null);
+      jumpTo(target.locator);
+    });
+    node.appendChild(continueBtn);
+    const stayBtn = document.createElement("button");
+    stayBtn.type = "button";
+    stayBtn.className = "toast-action";
+    stayBtn.textContent = "Stay here";
+    stayBtn.addEventListener("click", () => {
+      const position = lastPosition || offerFrom;
+      closeOffer();
+      baseTime = null;
+      if (position) save(position.locator, position.progressPercent);
+    });
+    node.appendChild(stayBtn);
+    stack.appendChild(node);
+    offerNode = node;
+  }
+
+  function handleStored(sent, payload) {
+    const stored = payload.progress;
+    if (!stored) return;
+    knownTime = Math.max(knownTime, stored.clientUpdatedAt || 0);
+    if (payload.applied || stored.locator === sent.locator) {
+      baseTime = null;
+      if (payload.applied) ownStoredTime = stored.clientUpdatedAt;
+      setLabel(stored.progressPercent, null);
+      return;
     }
-  };
+    if (stored.clientUpdatedAt === ownStoredTime) {
+      // Beaten only by this tab's previous save, so resend with a fresh time.
+      lastStamp = Math.max(Date.now(), lastStamp + 1);
+      queue({ ...sent, clientUpdatedAt: lastStamp });
+      flushAgain = true;
+      return;
+    }
+    // Kept until the reader picks a position, so nothing read is lost if the tab closes first.
+    queue(sent);
+    setLabel(sent.progressPercent, "pending");
+    showOffer(stored, sent);
+  }
+
+  async function flush() {
+    if (flushing) { flushAgain = true; return; }
+    flushing = true;
+    try {
+      for (const [key, entry] of Object.entries(readProgressQueue())) {
+        if (!key.startsWith(keyPrefix)) continue;
+        if (key === ownKey && offer) continue;
+        let response;
+        try {
+          response = await fetch(`/api/v1/books/${encodeURIComponent(entry.bookID)}/progress`, {
+            method: "PUT",
+            credentials: "same-origin",
+            headers: { Accept: "application/json", "Content-Type": "application/json", ...csrfHeaders("PUT", {}) },
+            body: JSON.stringify({ ...entry, sentAt: Date.now() }),
+          });
+        } catch (_) {
+          if (key === ownKey) setLabel(entry.progressPercent, "pending");
+          continue;
+        }
+        const drop = response.ok || PROGRESS_DROP_STATUSES.includes(response.status);
+        if (!drop) {
+          if (key === ownKey) setLabel(entry.progressPercent, response.status === 401 ? "signin" : "pending");
+          continue;
+        }
+        const latest = readProgressQueue();
+        if (latest[key] && latest[key].clientUpdatedAt === entry.clientUpdatedAt && latest[key].locator === entry.locator) {
+          delete latest[key];
+          writeProgressQueue(latest);
+        }
+        if (key === ownKey && response.ok) handleStored(entry, await response.json().catch(() => ({})));
+      }
+    } finally {
+      flushing = false;
+      if (flushAgain) { flushAgain = false; flush(); }
+    }
+  }
+
+  async function save(locator, progressPercent) {
+    if (offer) {
+      // A move the reader made after the offer appeared means they chose to stay.
+      const turned = locator !== offerFrom?.locator && lastInputAt > offerShownAt;
+      if (!turned) {
+        lastPosition = { bookID, locator, progressPercent, clientUpdatedAt: offerFrom?.clientUpdatedAt ?? 0 };
+        queue(lastPosition);
+        setLabel(progressPercent, "pending");
+        return;
+      }
+      closeOffer();
+      baseTime = null;
+    }
+    // Strictly increasing, so two saves in one millisecond do not tie and reject the second.
+    if (baseTime === null) lastStamp = Math.max(Date.now(), lastStamp + 1);
+    lastPosition = { bookID, locator, progressPercent, clientUpdatedAt: baseTime ?? lastStamp };
+    queue(lastPosition);
+    await flush();
+  }
+
+  async function load() {
+    const pending = readProgressQueue()[ownKey] || null;
+    let stored;
+    try {
+      stored = (await requestJSON(`/api/v1/books/${bookID}/progress`)).progress;
+    } catch (_) {
+      baseTime = pending ? pending.clientUpdatedAt : 0;
+      return { progress: pending };
+    }
+    knownTime = stored?.clientUpdatedAt || 0;
+    const opening = pickOpeningProgress(stored, pending);
+    if (opening.offer) showOffer(opening.offer, pending);
+    else if (pending) flush();
+    return { progress: opening.progress };
+  }
+
+  async function checkServer() {
+    await flush();
+    try {
+      const stored = (await requestJSON(`/api/v1/books/${bookID}/progress`)).progress;
+      if (stored && stored.clientUpdatedAt > knownTime && stored.locator !== lastPosition?.locator) showOffer(stored, lastPosition);
+    } catch (_) {}
+  }
+
+  window.addEventListener("online", () => { flush(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") checkServer();
+    else flush();
+  });
+
+  return { save, load };
 }
 
 // Adds a Copy button to each fenced code block and re-runs Prism if it's loaded.
@@ -136,9 +345,16 @@ if (readerRoot) {
   }
   const progressStatus = document.querySelector("[data-progress-status]");
   const highlightsList = document.querySelector("[data-highlights-list]");
-  const saveProgress = isGuest
-    ? async () => {} // guests don't have an account to save progress to
-    : saveReaderProgressFactory(bookID, progressStatus);
+  const progressSync = isGuest
+    ? null // guests don't have an account to save progress to
+    : createProgressSync({
+      bookID,
+      userID: readerRoot.getAttribute("data-user-id") || "",
+      progressStatus,
+      jumpTo: (locator) => { if (typeof jumpToLocator === "function") jumpToLocator(locator); },
+    });
+  const saveProgress = progressSync ? progressSync.save : async () => {};
+  const loadProgress = progressSync ? progressSync.load : async () => ({ progress: null });
   const currentHighlights = (() => {
     const raw = document.getElementById("reader-highlights-data")?.textContent?.trim();
     if (!raw) return [];
@@ -430,7 +646,9 @@ if (readerRoot) {
   }
 
   // ----- Reading settings (font size + theme + family + line height) -----
-  const SETTINGS_KEY = "moco-reader-settings";
+  const readerUserID = readerRoot.getAttribute("data-user-id") || "";
+  const LEGACY_SETTINGS_KEY = "moco-reader-settings";
+  const SETTINGS_KEY = isGuest ? LEGACY_SETTINGS_KEY : `${LEGACY_SETTINGS_KEY}:${readerUserID}`;
   const FONT_FAMILIES = {
     serif:    '"Cormorant Garamond", Georgia, serif',
     sans:     '"Manrope", system-ui, -apple-system, "Segoe UI", sans-serif',
@@ -445,7 +663,7 @@ if (readerRoot) {
     // EPUB page layout: "auto" = two-up on wide screens, "single" = one page always.
     spread: "auto",
   };
-  const settings = { ...defaultSettings, ...safeJSON(localStorage.getItem(SETTINGS_KEY)) };
+  const settings = { ...defaultSettings, ...safeJSON(localStorage.getItem(SETTINGS_KEY) ?? localStorage.getItem(LEGACY_SETTINGS_KEY)) };
 
   function safeJSON(raw) { try { return raw ? JSON.parse(raw) : {}; } catch (_) { return {}; } }
 
@@ -506,10 +724,48 @@ if (readerRoot) {
     applyEpubSpread();
     applyPdfSpread();
   }
-  function persistSettings() {
+  const SETTINGS_UPDATED_KEY = `${SETTINGS_KEY}-updated-at`;
+  let settingsPushTimer = null;
+  function adoptAccountSettings(data) {
+    for (const key of Object.keys(defaultSettings)) {
+      if (key in data.settings) settings[key] = data.settings[key];
+    }
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    localStorage.setItem(SETTINGS_UPDATED_KEY, String(data.updatedAt));
+    applySettings();
+  }
+  function pushSettings(updatedAt) {
+    if (isGuest) return;
+    clearTimeout(settingsPushTimer);
+    settingsPushTimer = setTimeout(() => {
+      requestJSON("/api/v1/me/reader-settings", {
+        method: "PUT",
+        body: JSON.stringify({ settings, updatedAt, sentAt: Date.now() }),
+      }).then((data) => {
+        const unchanged = Number(localStorage.getItem(SETTINGS_UPDATED_KEY)) === updatedAt;
+        if (data.settings && unchanged) adoptAccountSettings(data);
+      }).catch(() => {});
+    }, 800);
+  }
+  function persistSettings() {
+    const updatedAt = Date.now();
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    localStorage.setItem(SETTINGS_UPDATED_KEY, String(updatedAt));
+    pushSettings(updatedAt);
   }
   applySettings();
+
+  // The local copy is already on screen; the account copy replaces it only when newer.
+  if (!isGuest) {
+    requestJSON("/api/v1/me/reader-settings").then((data) => {
+      const localUpdatedAt = Number(localStorage.getItem(SETTINGS_UPDATED_KEY)) || 0;
+      if (data.settings && data.updatedAt > localUpdatedAt) {
+        adoptAccountSettings(data);
+      } else if (localStorage.getItem(SETTINGS_KEY) && (!data.settings || localUpdatedAt > data.updatedAt)) {
+        pushSettings(localUpdatedAt || Date.now());
+      }
+    }).catch(() => {});
+  }
 
   document.querySelector("[data-font-scale]")?.addEventListener("input", (event) => {
     settings.fontScale = Number(event.target.value);
@@ -650,7 +906,7 @@ if (readerRoot) {
       });
     }
 
-    requestJSON(`/api/v1/books/${bookID}/progress`).then((data) => {
+    loadProgress().then((data) => {
       const locator = data.progress?.locator;
       if (locator) {
         lastProgressLocator = locator;
@@ -1014,7 +1270,7 @@ if (readerRoot) {
         epubLocationsReady = true;
         if (epubPageInput) epubPageInput.disabled = false;
       }).catch(() => {});
-      const savedProgressPromise = requestJSON(`/api/v1/books/${bookID}/progress`).catch(() => null);
+      const savedProgressPromise = loadProgress().catch(() => null);
 
       let userMovedEpub = false;
       let epubNavBusy = false;
@@ -1734,7 +1990,7 @@ if (readerRoot) {
       });
 
       try {
-        const data = await requestJSON(`/api/v1/books/${bookID}/progress`);
+        const data = await loadProgress();
         const locator = data.progress?.locator || "";
         if (locator.startsWith("page:")) {
           const parsed = Number(locator.split(":")[1]);

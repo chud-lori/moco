@@ -46,10 +46,11 @@ if (authForm) {
     setMessage(message, "Working…");
     setButtonLoading(submitBtn, true, "Working…");
     try {
-      await requestJSON(`/api/v1/auth/${authForm.dataset.mode}`, {
+      const data = await requestJSON(`/api/v1/auth/${authForm.dataset.mode}`, {
         method: "POST",
         body: JSON.stringify({ email, password }),
       });
+      await switchOfflineReadingUser(data.user?.id || "");
       window.location.href = "/app";
     } catch (error) {
       setMessage(message, error.message || "Something went wrong.", "error");
@@ -76,6 +77,7 @@ document.addEventListener("click", async (event) => {
   setButtonLoading(btn, true, "Signing out…");
   try {
     await requestJSON("/api/v1/auth/logout", { method: "POST", body: "{}" });
+    await clearOfflineReading();
     window.location.href = "/";
   } catch (error) {
     setButtonLoading(btn, false);

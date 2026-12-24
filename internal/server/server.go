@@ -470,6 +470,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/books/{id}/cover", s.handleServeBookCover)
 	s.mux.HandleFunc("GET /api/v1/books/{id}/progress", s.handleGetProgress)
 	s.mux.HandleFunc("PUT /api/v1/books/{id}/progress", s.handlePutProgress)
+	s.mux.HandleFunc("GET /api/v1/me/reader-settings", s.handleGetReaderSettings)
+	s.mux.HandleFunc("PUT /api/v1/me/reader-settings", s.handlePutReaderSettings)
 	s.mux.HandleFunc("GET /api/v1/books/{id}/highlights", s.handleGetHighlights)
 	s.mux.HandleFunc("POST /api/v1/books/{id}/highlights", s.handleCreateHighlight)
 	s.mux.HandleFunc("GET /api/v1/books/{id}/highlights/export", s.handleExportHighlights)
@@ -1631,6 +1633,8 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Locator         string  `json:"locator"`
 		ProgressPercent float64 `json:"progressPercent"`
+		ClientUpdatedAt *int64  `json:"clientUpdatedAt"`
+		SentAt          *int64  `json:"sentAt"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -1644,18 +1648,21 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 	} else if pct > 100 {
 		pct = 100
 	}
+	now := time.Now().UTC()
 	progress := store.ReadingProgress{
 		UserID:          user.ID,
 		BookID:          book.ID,
 		Locator:         req.Locator,
 		ProgressPercent: pct,
-		UpdatedAt:       time.Now().UTC(),
+		UpdatedAt:       now,
+		ClientUpdatedAt: serverClientTime(req.ClientUpdatedAt, req.SentAt, now),
 	}
-	if err := s.store.UpsertProgress(r.Context(), progress); err != nil {
+	stored, applied, err := s.store.UpsertProgress(r.Context(), progress)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to save progress"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"progress": progress})
+	writeJSON(w, http.StatusOK, map[string]any{"progress": stored, "applied": applied})
 }
 
 func (s *Server) handleGetHighlights(w http.ResponseWriter, r *http.Request) {
@@ -2859,15 +2866,20 @@ func (s *Server) handleServiceWorker(w http.ResponseWriter, _ *http.Request) {
 // and offline fallback for the library shell.
 const CACHE = 'moco-` + AssetVersion + `';
 const STATIC = ['/static/styles.css?v=` + AssetVersion + `', '/static/app.js?v=` + AssetVersion + `', '/manifest.webmanifest'];
+importScripts('/static/sw-books.js?v=` + AssetVersion + `');
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(STATIC)));
   self.skipWaiting();
 });
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== BOOK_CACHE).map((k) => caches.delete(k))))
   );
   self.clients.claim();
+});
+self.addEventListener('message', (event) => {
+  if (event.data?.type !== 'clear-offline-books') return;
+  event.waitUntil(clearBookCache().catch(() => {}).finally(() => event.ports[0]?.postMessage('cleared')));
 });
 self.addEventListener('fetch', (event) => {
   const req = event.request;
@@ -2875,6 +2887,10 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   // Only handle same-origin static assets and the bare app routes.
   if (url.origin !== self.location.origin) return;
+  if (bookCacheTarget(url.pathname)) {
+    event.respondWith(fetchBook(event));
+    return;
+  }
   if (url.pathname.startsWith('/api/')) return;
   if (url.pathname.startsWith('/static/') || STATIC.includes(url.pathname)) {
     event.respondWith(
