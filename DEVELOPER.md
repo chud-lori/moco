@@ -390,6 +390,16 @@ Don't put these in `.env`: compose loads `.env` into the container via `env_file
 docker compose run --rm moco moco -migrate-storage
 ```
 
+### Resetting a reader's password
+
+There is no mail server, so the operator prints a one-time link and sends it to the reader directly:
+
+```sh
+docker compose exec moco moco reset-password reader@example.com
+```
+
+The link is valid for 30 minutes and works once. Setting a new password through it signs the account out everywhere. Set `MOCO_PUBLIC_URL` so the printed link is absolute.
+
 ### Backups
 
 The only **truly stateful** thing on the VM is `var/moco.sqlite` (when using R2 storage). Snapshot it with `cron`:

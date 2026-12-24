@@ -78,8 +78,14 @@
         </section>
 
         <section class="auth-card">
+          <h2 style="margin-top:0">Your data</h2>
+          <p class="auth-copy">Download a zip with your account details, every book you uploaded, your highlights as Markdown and JSON, and your reading positions.</p>
+          <a class="button subtle" href="/api/v1/me/export" download data-export-account>Download your data</a>
+        </section>
+
+        <section class="auth-card">
           <h2 style="margin-top:0; color: var(--danger)">Delete account</h2>
-          <p class="auth-copy">This permanently removes your account, all uploaded books, highlights, bookmarks, and tags. This cannot be undone.</p>
+          <p class="auth-copy">This permanently removes your account, all uploaded books, highlights, bookmarks, and tags. This cannot be undone. <a class="text-link" href="/api/v1/me/export" download>Download your data first</a>.</p>
           <form class="stack-form" data-delete-account-form data-has-password="{{ if .HasPassword }}1{{ else }}0{{ end }}" novalidate>
             {{ if .HasPassword }}
               <label><span>Confirm with your password</span>

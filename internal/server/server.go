@@ -24,6 +24,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -60,12 +61,13 @@ type Config struct {
 }
 
 type Server struct {
-	cfg         Config
-	mux         *http.ServeMux
-	templates   *template.Template
-	store       *store.Store
-	storage     storage.Backend
-	authLimiter *ipRateLimiter
+	cfg           Config
+	mux           *http.ServeMux
+	templates     *template.Template
+	store         *store.Store
+	storage       storage.Backend
+	authLimiter   *ipRateLimiter
+	exportLimiter *ipRateLimiter
 }
 
 func New(cfg Config) *Server {
@@ -98,7 +100,8 @@ func New(cfg Config) *Server {
 		store:   dbStore,
 		storage: cfg.Storage,
 
-		authLimiter: newIPRateLimiter(authBurst, authRefillInterval),
+		authLimiter:   newIPRateLimiter(authBurst, authRefillInterval),
+		exportLimiter: newIPRateLimiter(exportBurst, exportRefillInterval),
 	}
 
 	s.templates = template.Must(template.New("").Funcs(templateFuncs()).ParseFS(embeddedFiles, "web/templates/*.html"))
@@ -110,7 +113,8 @@ func New(cfg Config) *Server {
 
 // serveBackendObject streams an object from the storage backend to the
 // response. For the local backend it short-circuits to http.ServeFile (which
-// supports range requests, useful for pdf.js). For remote backends it does a
+// supports range requests, useful for pdf.js). Remote backends that support
+// ranged reads answer a single byte range with 206; otherwise it does a
 // simple streaming Get.
 func (s *Server) serveBackendObject(w http.ResponseWriter, r *http.Request, key, contentType, filename string) {
 	if contentType != "" {
@@ -124,6 +128,12 @@ func (s *Server) serveBackendObject(w http.ResponseWriter, r *http.Request, key,
 		http.ServeFile(w, r, path)
 		return
 	}
+	if rg := storage.RangeGetterOf(s.storage); rg != nil {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if s.serveBackendRange(w, r, rg, key) {
+			return
+		}
+	}
 	rc, err := s.storage.Get(r.Context(), key)
 	if err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -134,6 +144,86 @@ func (s *Server) serveBackendObject(w http.ResponseWriter, r *http.Request, key,
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
 	}
 	_, _ = io.Copy(w, rc)
+}
+
+// serveBackendRange answers 206 or 416, or returns false so the caller sends the full object.
+func (s *Server) serveBackendRange(w http.ResponseWriter, r *http.Request, rg storage.RangeGetter, key string) bool {
+	header := r.Header.Get("Range")
+	// No validators are sent, so an If-Range can never match and the full body is due.
+	if header == "" || r.Header.Get("If-Range") != "" {
+		return false
+	}
+	size, ok, err := s.storage.Stat(r.Context(), key)
+	if err != nil || !ok {
+		return false
+	}
+	start, end, result := parseByteRange(header, size)
+	switch result {
+	case byteRangeUnsatisfiable:
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+		http.Error(w, "requested range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+		return true
+	case byteRangeIgnore:
+		return false
+	}
+	rc, err := rg.GetRange(r.Context(), key, start, end)
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return true
+	}
+	defer rc.Close()
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+	w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+	w.WriteHeader(http.StatusPartialContent)
+	_, _ = io.Copy(w, rc)
+	return true
+}
+
+type byteRangeResult int
+
+const (
+	byteRangeIgnore byteRangeResult = iota
+	byteRangeOK
+	byteRangeUnsatisfiable
+)
+
+// parseByteRange ignores multi-range and malformed headers so they get a full 200.
+func parseByteRange(header string, size int64) (start, end int64, result byteRangeResult) {
+	spec, found := strings.CutPrefix(header, "bytes=")
+	if !found || strings.Contains(spec, ",") {
+		return 0, 0, byteRangeIgnore
+	}
+	first, last, found := strings.Cut(strings.TrimSpace(spec), "-")
+	if !found {
+		return 0, 0, byteRangeIgnore
+	}
+	if first == "" {
+		n, err := strconv.ParseUint(last, 10, 63)
+		if err != nil {
+			return 0, 0, byteRangeIgnore
+		}
+		if n == 0 || size == 0 {
+			return 0, 0, byteRangeUnsatisfiable
+		}
+		suffix := min(int64(n), size)
+		return size - suffix, size - 1, byteRangeOK
+	}
+	a, err := strconv.ParseUint(first, 10, 63)
+	if err != nil {
+		return 0, 0, byteRangeIgnore
+	}
+	start, end = int64(a), size-1
+	if last != "" {
+		b, err := strconv.ParseUint(last, 10, 63)
+		if err != nil || b < a {
+			return 0, 0, byteRangeIgnore
+		}
+		end = min(int64(b), size-1)
+	}
+	if start >= size {
+		return 0, 0, byteRangeUnsatisfiable
+	}
+	return start, end, byteRangeOK
 }
 
 // keyForBook returns the canonical storage key for a piece of a book.
@@ -344,6 +434,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /settings", s.handleSettings)
 	s.mux.HandleFunc("GET /books/{id}", s.handleBookDetail)
 	s.mux.HandleFunc("GET /books/{id}/read", s.handleReadBook)
+	s.mux.HandleFunc("GET /reset-password", s.handleResetPasswordPage)
 
 	// PWA assets
 	s.mux.HandleFunc("GET /manifest.webmanifest", s.handleManifest)
@@ -363,6 +454,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/v1/auth/password", s.rateLimited(s.handleChangePassword))
 	s.mux.HandleFunc("POST /api/v1/auth/password/set", s.rateLimited(s.handleSetInitialPassword))
 	s.mux.HandleFunc("DELETE /api/v1/auth/me", s.rateLimited(s.handleDeleteAccount))
+	s.mux.HandleFunc("POST /api/v1/auth/password/reset", s.rateLimited(s.handleResetPassword))
+	s.mux.HandleFunc("GET /api/v1/me/export", s.handleExportAccount)
 	s.mux.HandleFunc("GET /api/v1/books", s.handleBooks)
 	s.mux.HandleFunc("GET /api/v1/books/public", s.handlePublicBooks)
 	s.mux.HandleFunc("POST /api/v1/books/upload", s.handleUploadBook)
@@ -381,6 +474,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/v1/me/reader-settings", s.handlePutReaderSettings)
 	s.mux.HandleFunc("GET /api/v1/books/{id}/highlights", s.handleGetHighlights)
 	s.mux.HandleFunc("POST /api/v1/books/{id}/highlights", s.handleCreateHighlight)
+	s.mux.HandleFunc("GET /api/v1/books/{id}/highlights/export", s.handleExportHighlights)
 	s.mux.HandleFunc("GET /api/v1/books/{id}/bookmarks", s.handleListBookmarks)
 	s.mux.HandleFunc("POST /api/v1/books/{id}/bookmarks", s.handleCreateBookmark)
 	s.mux.HandleFunc("POST /api/v1/books/{id}/tags", s.handleAddTag)
@@ -969,6 +1063,11 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
 		return
 	}
+	uploadKey := r.Header.Get("Idempotency-Key")
+	if !validUploadKey(uploadKey) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid Idempotency-Key"})
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		var mbErr *http.MaxBytesError
@@ -978,6 +1077,17 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid multipart request"})
 		return
+	}
+	if uploadKey != "" {
+		existing, err := s.store.GetBookByUploadKey(r.Context(), user.ID, uploadKey)
+		if err == nil {
+			writeExistingUpload(w, existing)
+			return
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to check upload key"})
+			return
+		}
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -1157,8 +1267,20 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 		FileSize:         storedSize,
 		CreatedAt:        now,
 		UpdatedAt:        now,
+		UploadKey:        uploadKey,
 	}
 	if err := s.store.CreateBook(r.Context(), book); err != nil {
+		// No row points at this upload's files; the context may already be cancelled by a dropped client.
+		prefix := strings.TrimSuffix(keyForBook(user.ID, bookID, ""), "/")
+		if err := s.storage.DeletePrefix(context.WithoutCancel(r.Context()), prefix); err != nil {
+			log.Printf("upload %s: storage cleanup under %q failed: %v", bookID, prefix, err)
+		}
+		if errors.Is(err, store.ErrDuplicateUploadKey) {
+			if existing, err := s.store.GetBookByUploadKey(r.Context(), user.ID, uploadKey); err == nil {
+				writeExistingUpload(w, existing)
+				return
+			}
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to save book"})
 		return
 	}
@@ -1166,6 +1288,29 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 		"book": book,
 		"conversion": map[string]any{
 			"epubGenerated": derivedEPUBKey != "",
+		},
+	})
+}
+
+// validUploadKey accepts an absent key or up to 128 URL-safe characters.
+func validUploadKey(key string) bool {
+	if len(key) > 128 {
+		return false
+	}
+	for _, c := range key {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// writeExistingUpload answers a repeated Idempotency-Key with the book it already created.
+func writeExistingUpload(w http.ResponseWriter, book store.Book) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"book": book,
+		"conversion": map[string]any{
+			"epubGenerated": book.DerivedEPUBPath != "",
 		},
 	})
 }

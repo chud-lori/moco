@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 )
@@ -51,4 +52,12 @@ func (p *Prefixed) DeletePrefix(ctx context.Context, prefix string) error {
 
 func (p *Prefixed) LocalPath(ctx context.Context, key string) (string, func(), error) {
 	return p.inner.LocalPath(ctx, p.k(key))
+}
+
+func (p *Prefixed) GetRange(ctx context.Context, key string, start, end int64) (io.ReadCloser, error) {
+	rg := RangeGetterOf(p.inner)
+	if rg == nil {
+		return nil, errors.ErrUnsupported
+	}
+	return rg.GetRange(ctx, p.k(key), start, end)
 }
