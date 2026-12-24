@@ -1,4 +1,25 @@
 // ---------- Upload (XHR with progress, validation) ----------
+// Backoff before retry `attempt` (0-based) of an upload that lost its connection.
+function uploadRetryDelayMs(attempt) {
+  return [2000, 5000, 15000][attempt] ?? 30000;
+}
+
+// Repeats send() while it resolves { kind: "network" }; any server response or abort ends the loop.
+async function sendUploadWithRetry(send, { isOnline, waitOnline, sleep, onWaiting, signal }) {
+  for (let attempt = 0; ; attempt++) {
+    const result = await send();
+    if (result.kind !== "network") return result;
+    if (signal.aborted) return { kind: "aborted" };
+    onWaiting(attempt);
+    do {
+      if (!isOnline()) await waitOnline(signal);
+      if (signal.aborted) return { kind: "aborted" };
+      await sleep(uploadRetryDelayMs(attempt), signal);
+      if (signal.aborted) return { kind: "aborted" };
+    } while (!isOnline());
+  }
+}
+
 const uploadForm = document.querySelector("[data-upload-form]");
 if (uploadForm) {
   const message = document.querySelector("[data-upload-message]");
@@ -22,6 +43,13 @@ if (uploadForm) {
     submitBtn?.before(progressEl);
   }
   const progressBar = progressEl.querySelector("[data-upload-progress-bar]");
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "button subtle upload-cancel";
+  cancelBtn.textContent = "Cancel upload";
+  cancelBtn.hidden = true;
+  submitBtn?.after(cancelBtn);
 
   const convertRow = uploadForm.querySelector("[data-convert-row]");
   const convertCheckbox = uploadForm.querySelector("[data-convert-checkbox]");
@@ -527,56 +555,97 @@ if (uploadForm) {
       }
     }
 
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/v1/books/upload");
-    xhr.responseType = "json";
-    const csrf = getCookie("moco_csrf");
-    if (csrf) xhr.setRequestHeader("X-CSRF-Token", csrf);
-    xhr.upload.addEventListener("progress", (e) => {
-      if (e.lengthComputable) {
-        const pct = (e.loaded / e.total) * 100;
-        progressBar.style.width = `${pct}%`;
-        progressEl.setAttribute("aria-valuenow", String(Math.round(pct)));
-        setMessage(message, `Uploading ${Math.round(pct)}%…`);
-      }
+    const uploadKey = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    const controller = new AbortController();
+    let currentXhr = null;
+    const sendOnce = () => new Promise((resolve) => {
+      const xhr = new XMLHttpRequest();
+      currentXhr = xhr;
+      let dropped = false;
+      // Some browsers leave a stalled XHR open when the network goes away.
+      const onOffline = () => { dropped = true; xhr.abort(); };
+      window.addEventListener("offline", onOffline);
+      const finish = (result) => {
+        window.removeEventListener("offline", onOffline);
+        currentXhr = null;
+        resolve(result);
+      };
+      xhr.open("POST", "/api/v1/books/upload");
+      xhr.responseType = "json";
+      const csrf = getCookie("moco_csrf");
+      if (csrf) xhr.setRequestHeader("X-CSRF-Token", csrf);
+      xhr.setRequestHeader("Idempotency-Key", uploadKey);
+      xhr.upload.addEventListener("progress", (e) => {
+        if (e.lengthComputable) {
+          const pct = (e.loaded / e.total) * 100;
+          progressBar.style.width = `${pct}%`;
+          progressEl.setAttribute("aria-valuenow", String(Math.round(pct)));
+          setMessage(message, `Uploading ${Math.round(pct)}%…`);
+        }
+      });
+      xhr.upload.addEventListener("load", () => {
+        // Upload finished; if conversion is requested the server may take a few
+        // seconds to extract text and rebuild the EPUB. Tell the user.
+        if (convertCheckbox?.checked) {
+          setMessage(message, "Converting to EPUB… this can take a few seconds for large books.");
+        } else {
+          setMessage(message, "Saving…");
+        }
+      });
+      xhr.addEventListener("load", () => finish({ kind: "response", status: xhr.status, data: xhr.response || {} }));
+      xhr.addEventListener("error", () => finish({ kind: "network" }));
+      xhr.addEventListener("abort", () => finish({ kind: dropped ? "network" : "aborted" }));
+      xhr.send(formData);
     });
-    xhr.upload.addEventListener("load", () => {
-      // Upload finished; if conversion is requested the server may take a few
-      // seconds to extract text and rebuild the EPUB. Tell the user.
-      if (convertCheckbox?.checked) {
-        setMessage(message, "Converting to EPUB… this can take a few seconds for large books.");
-      } else {
-        setMessage(message, "Saving…");
-      }
+
+    const cancel = () => {
+      controller.abort();
+      currentXhr?.abort();
+    };
+    const warnBeforeLeave = (e) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    cancelBtn.hidden = false;
+    cancelBtn.addEventListener("click", cancel);
+    window.addEventListener("beforeunload", warnBeforeLeave);
+
+    const result = await sendUploadWithRetry(sendOnce, {
+      isOnline: () => navigator.onLine,
+      waitOnline: (signal) => new Promise((resolve) => {
+        window.addEventListener("online", resolve, { once: true });
+        signal.addEventListener("abort", resolve, { once: true });
+      }),
+      sleep: (ms, signal) => new Promise((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      }),
+      onWaiting: () => setMessage(message, "Waiting for connection…"),
+      signal: controller.signal,
     });
-    xhr.addEventListener("load", () => {
-      const ok = xhr.status >= 200 && xhr.status < 300;
-      const data = xhr.response || {};
-      if (ok) {
-        progressBar.style.width = "100%";
-        setMessage(message, "Uploaded. Refreshing library…", "success");
-        toast("Book added to your library.", "success");
-        setTimeout(() => window.location.reload(), 400);
-      } else {
-        progressEl.classList.remove("is-active");
-        setButtonLoading(submitBtn, false);
-        const error = data.error || "Upload failed.";
-        setMessage(message, error, "error");
-        toast(error, "error");
-      }
-    });
-    xhr.addEventListener("error", () => {
-      progressEl.classList.remove("is-active");
-      setButtonLoading(submitBtn, false);
-      setMessage(message, "Network error. Please try again.", "error");
-      toast("Network error during upload.", "error");
-    });
-    xhr.addEventListener("abort", () => {
+
+    window.removeEventListener("beforeunload", warnBeforeLeave);
+    cancelBtn.removeEventListener("click", cancel);
+    cancelBtn.hidden = true;
+
+    if (result.kind === "aborted") {
       progressEl.classList.remove("is-active");
       setButtonLoading(submitBtn, false);
       setMessage(message, "Upload cancelled.", "error");
-    });
-
-    xhr.send(formData);
+      return;
+    }
+    const ok = result.status >= 200 && result.status < 300;
+    if (ok) {
+      progressBar.style.width = "100%";
+      setMessage(message, "Uploaded. Refreshing library…", "success");
+      toast("Book added to your library.", "success");
+      setTimeout(() => window.location.reload(), 400);
+    } else {
+      progressEl.classList.remove("is-active");
+      setButtonLoading(submitBtn, false);
+      const error = result.data.error || "Upload failed.";
+      setMessage(message, error, "error");
+      toast(error, "error");
+    }
   });
 }

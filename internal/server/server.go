@@ -967,6 +967,11 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
 		return
 	}
+	uploadKey := r.Header.Get("Idempotency-Key")
+	if !validUploadKey(uploadKey) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid Idempotency-Key"})
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		var mbErr *http.MaxBytesError
@@ -976,6 +981,17 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid multipart request"})
 		return
+	}
+	if uploadKey != "" {
+		existing, err := s.store.GetBookByUploadKey(r.Context(), user.ID, uploadKey)
+		if err == nil {
+			writeExistingUpload(w, existing)
+			return
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to check upload key"})
+			return
+		}
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -1155,8 +1171,20 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 		FileSize:         storedSize,
 		CreatedAt:        now,
 		UpdatedAt:        now,
+		UploadKey:        uploadKey,
 	}
 	if err := s.store.CreateBook(r.Context(), book); err != nil {
+		if errors.Is(err, store.ErrDuplicateUploadKey) {
+			// A concurrent request with the same key won the insert; drop this one's files.
+			prefix := strings.TrimSuffix(keyForBook(user.ID, bookID, ""), "/")
+			if err := s.storage.DeletePrefix(r.Context(), prefix); err != nil {
+				log.Printf("upload %s: storage cleanup under %q failed: %v", bookID, prefix, err)
+			}
+			if existing, err := s.store.GetBookByUploadKey(r.Context(), user.ID, uploadKey); err == nil {
+				writeExistingUpload(w, existing)
+				return
+			}
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to save book"})
 		return
 	}
@@ -1164,6 +1192,29 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 		"book": book,
 		"conversion": map[string]any{
 			"epubGenerated": derivedEPUBKey != "",
+		},
+	})
+}
+
+// validUploadKey accepts an absent key or up to 128 URL-safe characters.
+func validUploadKey(key string) bool {
+	if len(key) > 128 {
+		return false
+	}
+	for _, c := range key {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// writeExistingUpload answers a repeated Idempotency-Key with the book it already created.
+func writeExistingUpload(w http.ResponseWriter, book store.Book) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"book": book,
+		"conversion": map[string]any{
+			"epubGenerated": book.DerivedEPUBPath != "",
 		},
 	})
 }
