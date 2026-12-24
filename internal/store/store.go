@@ -24,6 +24,9 @@ var ErrNotFound = errors.New("not found")
 // ErrCredentialChanged means the password hash moved after the caller verified it.
 var ErrCredentialChanged = errors.New("credential changed")
 
+// ErrDuplicateUploadKey means the user already has a book created under this upload key.
+var ErrDuplicateUploadKey = errors.New("duplicate upload key")
+
 type Store struct {
 	db *sql.DB
 }
@@ -77,6 +80,7 @@ type Book struct {
 	CreatedAt        time.Time  `json:"createdAt"`
 	UpdatedAt        time.Time  `json:"updatedAt"`
 	LastOpenedAt     *time.Time `json:"lastOpenedAt,omitempty"`
+	UploadKey        string     `json:"-"`
 }
 
 type Bookmark struct {
@@ -133,7 +137,7 @@ type Highlight struct {
 }
 
 func Open(ctx context.Context, path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", withBusyTimeout(path))
 	if err != nil {
 		return nil, err
 	}
@@ -155,6 +159,15 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	}
 
 	return s, nil
+}
+
+// withBusyTimeout adds busy_timeout to the DSN, since the PRAGMA list in Open reaches only one pooled connection.
+func withBusyTimeout(path string) string {
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	return path + sep + "_pragma=busy_timeout(5000)"
 }
 
 func (s *Store) Close() error {
@@ -402,14 +415,34 @@ func (s *Store) CreateBook(ctx context.Context, book Book) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO books (
 			id, user_id, title, author, format, storage_path, cover_path, file_size,
-			created_at, updated_at, last_opened_at, original_filename, mime_type, derived_epub_path, visibility, reading_minutes, description
+			created_at, updated_at, last_opened_at, original_filename, mime_type, derived_epub_path, visibility, reading_minutes, description, upload_key
 		)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		book.ID, book.UserID, book.Title, book.Author, book.Format, book.StoragePath, book.CoverPath, book.FileSize,
 		book.CreatedAt.UTC().Format(time.RFC3339Nano), book.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		nullableTime(book.LastOpenedAt), book.OriginalFilename, book.MIMEType, book.DerivedEPUBPath, book.Visibility, book.ReadingMinutes, book.Description,
+		sql.NullString{String: book.UploadKey, Valid: book.UploadKey != ""},
 	)
+	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed: books.user_id, books.upload_key") {
+		return ErrDuplicateUploadKey
+	}
 	return err
+}
+
+// GetBookByUploadKey returns the user's book created under uploadKey, or ErrNotFound.
+func (s *Store) GetBookByUploadKey(ctx context.Context, userID, uploadKey string) (Book, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id FROM books WHERE user_id = ? AND upload_key = ?`,
+		userID, uploadKey,
+	).Scan(&id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Book{}, ErrNotFound
+		}
+		return Book{}, err
+	}
+	return s.GetBook(ctx, userID, id)
 }
 
 // UpdateUserAnonymousOwner toggles the user-level "hide my name on book

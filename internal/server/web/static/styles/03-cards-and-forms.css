@@ -580,6 +580,7 @@
   overflow: hidden;
 }
 .upload-progress.is-active { display: block; }
+.upload-cancel[hidden] { display: none; }
 .upload-progress-bar {
   height: 100%;
   width: 0%;
