@@ -119,6 +119,8 @@ type ReadingProgress struct {
 	Locator         string    `json:"locator"`
 	ProgressPercent float64   `json:"progressPercent"`
 	UpdatedAt       time.Time `json:"updatedAt"`
+	// ClientUpdatedAt is when the reader reached this position, in Unix milliseconds.
+	ClientUpdatedAt int64 `json:"clientUpdatedAt"`
 }
 
 type Highlight struct {
@@ -133,7 +135,8 @@ type Highlight struct {
 }
 
 func Open(ctx context.Context, path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	// The PRAGMA list below reaches one pooled connection; the DSN sets busy_timeout on every one.
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
 	}
@@ -726,24 +729,30 @@ func (s *Store) UpdateBookCoverPath(ctx context.Context, userID, id, coverPath s
 	return nil
 }
 
-func (s *Store) UpsertProgress(ctx context.Context, progress ReadingProgress) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO reading_progress (id, user_id, book_id, locator, progress_percent, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+// UpsertProgress keeps whichever position has the later ClientUpdatedAt and
+// returns the stored row, with applied reporting whether this write won.
+func (s *Store) UpsertProgress(ctx context.Context, progress ReadingProgress) (ReadingProgress, bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO reading_progress (id, user_id, book_id, locator, progress_percent, updated_at, client_updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(user_id, book_id) DO UPDATE SET
 			locator = excluded.locator,
 			progress_percent = excluded.progress_percent,
-			updated_at = excluded.updated_at`,
+			updated_at = excluded.updated_at,
+			client_updated_at = excluded.client_updated_at
+		WHERE excluded.client_updated_at > reading_progress.client_updated_at`,
 		"prog_"+progress.UserID+"_"+progress.BookID,
 		progress.UserID,
 		progress.BookID,
 		progress.Locator,
 		progress.ProgressPercent,
 		progress.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		progress.ClientUpdatedAt,
 	)
 	if err != nil {
-		return err
+		return ReadingProgress{}, false, err
 	}
+	rows, _ := res.RowsAffected()
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE books
 		SET last_opened_at = ?, updated_at = ?
@@ -753,18 +762,22 @@ func (s *Store) UpsertProgress(ctx context.Context, progress ReadingProgress) er
 		progress.BookID,
 		progress.UserID,
 	)
-	return err
+	if err != nil {
+		return ReadingProgress{}, false, err
+	}
+	stored, err := s.GetProgress(ctx, progress.UserID, progress.BookID)
+	return stored, rows > 0, err
 }
 
 func (s *Store) GetProgress(ctx context.Context, userID, bookID string) (ReadingProgress, error) {
 	var progress ReadingProgress
 	var updatedAt string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT user_id, book_id, locator, progress_percent, updated_at
+		SELECT user_id, book_id, locator, progress_percent, updated_at, client_updated_at
 		FROM reading_progress
 		WHERE user_id = ? AND book_id = ?`,
 		userID, bookID,
-	).Scan(&progress.UserID, &progress.BookID, &progress.Locator, &progress.ProgressPercent, &updatedAt)
+	).Scan(&progress.UserID, &progress.BookID, &progress.Locator, &progress.ProgressPercent, &updatedAt, &progress.ClientUpdatedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ReadingProgress{}, ErrNotFound

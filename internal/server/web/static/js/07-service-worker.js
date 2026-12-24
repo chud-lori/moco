@@ -40,3 +40,9 @@ if ("serviceWorker" in navigator && location.protocol !== "http:") {
     });
   });
 }
+
+// Removes offline book copies and unsent positions so a shared device keeps none of them.
+async function clearOfflineReading() {
+  localStorage.removeItem("moco-progress-queue");
+  if ("caches" in window) await caches.delete("moco-books").catch(() => {});
+}

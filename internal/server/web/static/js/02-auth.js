@@ -76,6 +76,7 @@ document.addEventListener("click", async (event) => {
   setButtonLoading(btn, true, "Signing out…");
   try {
     await requestJSON("/api/v1/auth/logout", { method: "POST", body: "{}" });
+    await clearOfflineReading();
     window.location.href = "/";
   } catch (error) {
     setButtonLoading(btn, false);

@@ -27,7 +27,7 @@
     <a class="reader-floating-close" href="{{ if .CurrentUser }}/app{{ else }}/discover{{ end }}" data-spa="off" aria-label="Close book and return to library" title="Close">
       <svg class="icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
     </a>
-    <div class="reader-app" data-reader data-book-id="{{ .Book.ID }}" data-reader-kind="{{ .ReaderKind }}" data-file-url="{{ .FileURL }}" {{ if not .CurrentUser }}data-guest="1"{{ end }}>
+    <div class="reader-app" data-reader data-book-id="{{ .Book.ID }}" data-reader-kind="{{ .ReaderKind }}" data-file-url="{{ .FileURL }}" {{ if .CurrentUser }}data-user-id="{{ .CurrentUser.ID }}"{{ else }}data-guest="1"{{ end }}>
       <header class="reader-topbar">
         <div class="reader-topbar-left">
           <a class="brand" href="{{ if .CurrentUser }}/app{{ else }}/discover{{ end }}" aria-label="Back to library"><span class="brand-mark">M</span><span class="brand-name">moco</span></a>
