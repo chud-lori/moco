@@ -160,7 +160,7 @@ function closeModal() {
   }
 }
 
-function openConfirm({ title, body, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false }) {
+function openConfirm({ title, body, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false, link = null }) {
   return new Promise((resolve) => {
     const modal = ensureModal();
     const card = modal.querySelector("[data-modal-card]");
@@ -193,6 +193,14 @@ function openConfirm({ title, body, confirmLabel = "Confirm", cancelLabel = "Can
 
     card.appendChild(titleEl);
     card.appendChild(bodyEl);
+    if (link) {
+      const linkEl = document.createElement("a");
+      linkEl.className = "text-link";
+      linkEl.href = link.href;
+      linkEl.textContent = link.label;
+      if (link.download) linkEl.setAttribute("download", "");
+      card.appendChild(linkEl);
+    }
     card.appendChild(actions);
 
     modal.classList.add("is-open");

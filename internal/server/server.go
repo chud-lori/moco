@@ -61,12 +61,13 @@ type Config struct {
 }
 
 type Server struct {
-	cfg         Config
-	mux         *http.ServeMux
-	templates   *template.Template
-	store       *store.Store
-	storage     storage.Backend
-	authLimiter *ipRateLimiter
+	cfg           Config
+	mux           *http.ServeMux
+	templates     *template.Template
+	store         *store.Store
+	storage       storage.Backend
+	authLimiter   *ipRateLimiter
+	exportLimiter *ipRateLimiter
 }
 
 func New(cfg Config) *Server {
@@ -99,7 +100,8 @@ func New(cfg Config) *Server {
 		store:   dbStore,
 		storage: cfg.Storage,
 
-		authLimiter: newIPRateLimiter(authBurst, authRefillInterval),
+		authLimiter:   newIPRateLimiter(authBurst, authRefillInterval),
+		exportLimiter: newIPRateLimiter(exportBurst, exportRefillInterval),
 	}
 
 	s.templates = template.Must(template.New("").Funcs(templateFuncs()).ParseFS(embeddedFiles, "web/templates/*.html"))
@@ -432,6 +434,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /settings", s.handleSettings)
 	s.mux.HandleFunc("GET /books/{id}", s.handleBookDetail)
 	s.mux.HandleFunc("GET /books/{id}/read", s.handleReadBook)
+	s.mux.HandleFunc("GET /reset-password", s.handleResetPasswordPage)
 
 	// PWA assets
 	s.mux.HandleFunc("GET /manifest.webmanifest", s.handleManifest)
@@ -451,6 +454,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/v1/auth/password", s.rateLimited(s.handleChangePassword))
 	s.mux.HandleFunc("POST /api/v1/auth/password/set", s.rateLimited(s.handleSetInitialPassword))
 	s.mux.HandleFunc("DELETE /api/v1/auth/me", s.rateLimited(s.handleDeleteAccount))
+	s.mux.HandleFunc("POST /api/v1/auth/password/reset", s.rateLimited(s.handleResetPassword))
+	s.mux.HandleFunc("GET /api/v1/me/export", s.handleExportAccount)
 	s.mux.HandleFunc("GET /api/v1/books", s.handleBooks)
 	s.mux.HandleFunc("GET /api/v1/books/public", s.handlePublicBooks)
 	s.mux.HandleFunc("POST /api/v1/books/upload", s.handleUploadBook)
@@ -467,6 +472,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/v1/books/{id}/progress", s.handlePutProgress)
 	s.mux.HandleFunc("GET /api/v1/books/{id}/highlights", s.handleGetHighlights)
 	s.mux.HandleFunc("POST /api/v1/books/{id}/highlights", s.handleCreateHighlight)
+	s.mux.HandleFunc("GET /api/v1/books/{id}/highlights/export", s.handleExportHighlights)
 	s.mux.HandleFunc("GET /api/v1/books/{id}/bookmarks", s.handleListBookmarks)
 	s.mux.HandleFunc("POST /api/v1/books/{id}/bookmarks", s.handleCreateBookmark)
 	s.mux.HandleFunc("POST /api/v1/books/{id}/tags", s.handleAddTag)

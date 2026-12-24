@@ -17,8 +17,9 @@ services:
       MOCO_ADDR: ":8080"
       MOCO_DATA_DIR: "/app/var"
     volumes:
-      # Persists the SQLite database and (when MOCO_STORAGE=local) book files.
-      # When using R2 you can remove this volume — files live in the bucket.
+      # Holds the SQLite database (every account, highlight and reading position)
+      # and, with MOCO_STORAGE=local, the book files. Keep it with either backend:
+      # removing it erases every account even when books live in R2.
       - ./var:/app/var
     # Hardening — defense in depth on top of the non-root USER in the Dockerfile.
     security_opt:

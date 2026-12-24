@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -14,6 +18,7 @@ import (
 
 	"moco/internal/server"
 	"moco/internal/storage"
+	"moco/internal/store"
 )
 
 func main() {
@@ -31,6 +36,20 @@ func main() {
 	dataDir := os.Getenv("MOCO_DATA_DIR")
 	if dataDir == "" {
 		dataDir = "var"
+	}
+
+	if flag.Arg(0) == "reset-password" {
+		if flag.NArg() != 2 {
+			log.Fatal("usage: moco reset-password <email>")
+		}
+		dbPath := os.Getenv("MOCO_DB_PATH")
+		if dbPath == "" {
+			dbPath = filepath.Join(dataDir, "moco.sqlite")
+		}
+		if err := runResetPassword(os.Stdout, dbPath, os.Getenv("MOCO_PUBLIC_URL"), flag.Arg(1)); err != nil {
+			log.Fatalf("reset-password: %v", err)
+		}
+		return
 	}
 
 	backend, kind, err := buildStorageBackend(dataDir)
@@ -110,6 +129,41 @@ func buildStorageBackend(dataDir string) (storage.Backend, string, error) {
 	default:
 		return nil, "", fmt.Errorf("unknown MOCO_STORAGE value %q (expected \"local\" or \"r2\")", mode)
 	}
+}
+
+// runResetPassword prints a one-time reset link for the operator to pass on to the reader.
+func runResetPassword(out io.Writer, dbPath, publicURL, email string) error {
+	if strings.TrimSpace(email) == "" {
+		return errors.New("usage: moco reset-password <email>")
+	}
+	// store.Open would create an empty database at a wrong path and then report "no account".
+	if _, err := os.Stat(dbPath); err != nil {
+		return fmt.Errorf("database not found at %s (set MOCO_DATA_DIR or MOCO_DB_PATH): %w", dbPath, err)
+	}
+	ctx := context.Background()
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	user, _, err := st.GetUserByEmail(ctx, email)
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("no account with email %q", email)
+	}
+	if err != nil {
+		return err
+	}
+	token, err := st.CreatePasswordReset(ctx, user.ID, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	link := strings.TrimRight(publicURL, "/") + "/reset-password?token=" + url.QueryEscape(token)
+	fmt.Fprintln(out, link)
+	fmt.Fprintf(out, "Single use, valid for %s. Earlier links for %s no longer work.\n", store.PasswordResetTTL, user.Email)
+	if publicURL == "" {
+		fmt.Fprintln(out, "MOCO_PUBLIC_URL is not set, so put this server's address in front of the link.")
+	}
+	return nil
 }
 
 func envBool(key string) bool {

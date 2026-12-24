@@ -197,6 +197,9 @@
             <p class="section-label">Highlights</p>
             <h2>Saved passages</h2>
             <p>{{ if .CurrentUser }}Selections are saved per user, even on public books.{{ else }}Public books are readable without login. Sign in to save highlights.{{ end }}</p>
+            {{ if .CurrentUser }}
+            <p data-export-highlights>Export: <a class="text-link" href="/api/v1/books/{{ .Book.ID }}/highlights/export?format=md" download>Markdown</a> · <a class="text-link" href="/api/v1/books/{{ .Book.ID }}/highlights/export?format=json" download>JSON</a></p>
+            {{ end }}
           </div>
           <div class="notes-stack" data-highlights-list>
             {{ if .Highlights }}
